@@ -1,0 +1,33 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dev-dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /dagster
+    schedule:
+      interval: weekly
+    # Dagster packages must move together (dagster-postgres/-docker use a different version
+    # scheme), so review these by hand instead of letting a bot bump one of them.
+    ignore:
+      - dependency-name: "dagster*"
+
+  - package-ecosystem: docker
+    directory: /dagster
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /spark
+    schedule:
+      interval: weekly

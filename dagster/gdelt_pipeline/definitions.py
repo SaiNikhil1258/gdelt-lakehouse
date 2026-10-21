@@ -1,6 +1,9 @@
 from dagster import Definitions, define_asset_job, ScheduleDefinition
 from .resources import IcebergSparkResource
 from .sensors import gkg_availability_sensor
+from .alert_sensor import gdelt_health_sensor
+from .verification import verify_job, verify_schedule
+from .maintenance import maintenance_job, maintenance_schedule
 from .assets import (
     bronze_events, bronze_mentions, bronze_gkg,
     silver_events_india, silver_mentions_enriched,
@@ -29,8 +32,8 @@ defs = Definitions(
         silver_events_india, silver_mentions_enriched,
         gold_bilateral_sentiment, gold_state_conflict, gold_mention_counts,
     ],
-    jobs=[main_job, gkg_job],
-    schedules=[main_schedule],
-    sensors=[gkg_availability_sensor],
+    jobs=[main_job, gkg_job, verify_job, maintenance_job],
+    schedules=[main_schedule, verify_schedule, maintenance_schedule],
+    sensors=[gkg_availability_sensor, gdelt_health_sensor],
     resources={"spark": IcebergSparkResource()},
 )

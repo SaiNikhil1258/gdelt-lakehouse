@@ -9,3 +9,5 @@ dagster_home/
 .backfill.lock
 *.log
 .ipynb_checkpoints/
+*:Zone.Identifier
+*:Zone.Identifier

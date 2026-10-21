@@ -1,0 +1,58 @@
+name: CD (local stack)
+
+# Deploys to the Docker stack on YOUR machine through a self-hosted GitHub runner.
+# One-time setup: GitHub repo -> Settings -> Actions -> Runners -> New self-hosted runner, install it
+# on the machine that runs the stack, and give it the label `lakehouse`.
+# Then (recommended) create an Environment called `local` with yourself as required reviewer, so a
+# deploy waits for your approval.
+#
+# Runs after CI has succeeded on main, or by hand (Actions -> CD -> Run workflow).
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      with_monitoring:
+        description: "Also start Prometheus + Grafana"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-local
+  cancel-in-progress: false      # never interrupt a deploy half-way
+
+jobs:
+  deploy:
+    # Only deploy a commit whose CI passed. A manual run is allowed on any branch you choose.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: [self-hosted, lakehouse]
+    environment: local
+    timeout-minutes: 30
+    steps:
+      # The runner's work directory is a throw-away checkout; the live stack lives in DEPLOY_DIR
+      # (set as a repository variable, e.g. /home/me/gdelt-lakehouse) so volumes and .env stay put.
+      - name: Deploy
+        shell: bash
+        env:
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          WITH_MON: ${{ github.event_name == 'workflow_dispatch' && inputs.with_monitoring || 'true' }}
+        run: |
+          test -n "$DEPLOY_DIR" || { echo "Set the repository variable DEPLOY_DIR"; exit 1; }
+          cd "$DEPLOY_DIR"
+          args=(--ref "$SHA")
+          [ "$WITH_MON" = "true" ] && args+=(--with-monitoring)
+          bash scripts/deploy.sh "${args[@]}"
+
+      - name: Upload deploy logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-logs
+          path: ${{ vars.DEPLOY_DIR }}/logs/deploy_*/
+          if-no-files-found: ignore
