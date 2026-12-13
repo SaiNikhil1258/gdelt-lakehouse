@@ -57,6 +57,8 @@ jobs:
           # it on the host (which may have no Java / pytest / ruff). A manual run on an arbitrary
           # branch has no such guarantee, so it keeps the tests.
           CI_PASSED: ${{ github.event_name == 'workflow_run' }}
+          # minio/minio and minio/mc are gone from Docker Hub; CI's overlay builds both from source.
+          DEPLOY_COMPOSE_EXTRA: ci/docker-compose.ci.yml
         run: |
           test -n "$DEPLOY_DIR" || { echo "Set the repository variable DEPLOY_DIR"; exit 1; }
           cd "$DEPLOY_DIR"

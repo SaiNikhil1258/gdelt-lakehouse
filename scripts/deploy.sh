@@ -9,6 +9,11 @@
 #   bash scripts/deploy.sh --dry-run            print what would happen, change nothing
 #   bash scripts/deploy.sh --force              deploy even if a backfill is running
 #
+# Environment:
+#   DEPLOY_COMPOSE_EXTRA="ci/docker-compose.ci.yml"   extra compose files layered after the others
+#                                                     (the source-built MinIO, while Docker Hub has none)
+#   DEPLOY_WAIT_SECONDS=300                           how long to wait for the stack to become healthy
+#
 # What it does, in order:
 #   1. refuses to run on a dirty working tree (so a rollback can never lose uncommitted work)
 #      and while a backfill Spark application is running (a rebuild would kill it half-way)
@@ -88,6 +93,12 @@ main() {
   WAIT_SECONDS="${DEPLOY_WAIT_SECONDS:-300}"
   FILES=(-f docker-compose.yml)
   [[ $WITH_MON -eq 1 ]] && FILES+=(-f docker-compose.monitoring.yml)
+  # Extra compose files layered last (space-separated, relative to the repo root).
+  local extra
+  for extra in ${DEPLOY_COMPOSE_EXTRA:-}; do
+    [[ -f "$extra" ]] || { echo "FAIL: DEPLOY_COMPOSE_EXTRA file not found: $extra"; exit 1; }
+    FILES+=(-f "$extra")
+  done
 
   step "Preflight"
   git rev-parse --is-inside-work-tree > /dev/null 2>&1 || { echo "FAIL: not a git checkout"; exit 1; }
