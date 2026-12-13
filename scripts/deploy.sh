@@ -60,7 +60,7 @@ wait_healthy() {
   local deadline=$((SECONDS + WAIT_SECONDS)) workers
   while [[ $SECONDS -lt $deadline ]]; do
     workers=$(curl -sf http://localhost:8080/json/ 2> /dev/null \
-      | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["aliveworkers"]))' 2> /dev/null || echo 0)
+      | python3 -c 'import json,sys; w=json.load(sys.stdin)["aliveworkers"]; print(w if isinstance(w,int) else len(w))' 2> /dev/null || echo 0)
     if curl -sf http://localhost:8181/v1/config > /dev/null \
       && [[ "$workers" -ge 1 ]] \
       && curl -sf http://localhost:3000/server_info > /dev/null \
