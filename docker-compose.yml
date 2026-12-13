@@ -49,6 +49,11 @@ services:
     networks: [lakehouse-net]
 
   # ─────────────── Shared Iceberg client jars (one download, no drift) ───────────────
+  # curl -f: an HTTP error (404, 503 from Maven) fails the command instead of saving the error page
+  # as a ".jar" and printing "ready". --retry/--retry-all-errors ride out short network hiccups.
+  # The && chain stops at the first failure, so the container exits non-zero and every service with
+  # `condition: service_completed_successfully` on jar-fetcher refuses to start.
+  # Requires curl >= 7.71 for --retry-all-errors (curlimages/curl:8.10.1 is fine).
   jar-fetcher:
     image: curlimages/curl:8.10.1
     container_name: jar-fetcher
@@ -62,13 +67,13 @@ services:
       AWS_SDK_V2_BUNDLE_VERSION: ${AWS_SDK_V2_BUNDLE_VERSION}
     entrypoint: >
       /bin/sh -c "
-      curl -sL -o /opt/iceberg-jars/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /opt/iceberg-jars/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar
       https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/${ICEBERG_VERSION}/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar &&
-      curl -sL -o /opt/iceberg-jars/hadoop-aws-${HADOOP_AWS_VERSION}.jar
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /opt/iceberg-jars/hadoop-aws-${HADOOP_AWS_VERSION}.jar
       https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/${HADOOP_AWS_VERSION}/hadoop-aws-${HADOOP_AWS_VERSION}.jar &&
-      curl -sL -o /opt/iceberg-jars/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /opt/iceberg-jars/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar
       https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/${AWS_SDK_BUNDLE_VERSION}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar &&
-      curl -sL -o /opt/iceberg-jars/awssdk-bundle-${AWS_SDK_V2_BUNDLE_VERSION}.jar
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /opt/iceberg-jars/awssdk-bundle-${AWS_SDK_V2_BUNDLE_VERSION}.jar
       https://repo1.maven.org/maven2/software/amazon/awssdk/bundle/${AWS_SDK_V2_BUNDLE_VERSION}/bundle-${AWS_SDK_V2_BUNDLE_VERSION}.jar &&
       echo 'Iceberg client jars ready.'
       "

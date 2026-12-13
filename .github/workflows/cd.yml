@@ -6,7 +6,7 @@ name: CD (local stack)
 # Then (recommended) create an Environment called `local` with yourself as required reviewer, so a
 # deploy waits for your approval.
 #
-# Runs after CI has succeeded on main, or by hand (Actions -> CD -> Run workflow).
+# Runs after CI has succeeded on a push to main, or by hand (Actions -> CD -> Run workflow).
 on:
   workflow_run:
     workflows: ["CI"]
@@ -28,8 +28,17 @@ concurrency:
 
 jobs:
   deploy:
-    # Only deploy a commit whose CI passed. A manual run is allowed on any branch you choose.
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Automatic deploys only for a CI run that
+    #   * succeeded,
+    #   * was started by a push (not the nightly schedule or a pull request: otherwise every night
+    #     leaves a pending approval, and a fork PR whose branch is called "main" would match too),
+    #   * belongs to this repository.
+    # A manual run is allowed on any branch you choose.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: [self-hosted, lakehouse]
     environment: local
     timeout-minutes: 30
@@ -41,12 +50,19 @@ jobs:
         env:
           DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-          WITH_MON: ${{ github.event_name == 'workflow_dispatch' && inputs.with_monitoring || 'true' }}
+          # `a && b || c` is wrong here: when the input is false it falls through to 'true'.
+          # This form yields the input's value for a manual run and true for an automatic one.
+          WITH_MON: ${{ github.event_name != 'workflow_dispatch' || inputs.with_monitoring }}
+          # CI already linted and tested exactly this commit, so an automatic deploy does not repeat
+          # it on the host (which may have no Java / pytest / ruff). A manual run on an arbitrary
+          # branch has no such guarantee, so it keeps the tests.
+          CI_PASSED: ${{ github.event_name == 'workflow_run' }}
         run: |
           test -n "$DEPLOY_DIR" || { echo "Set the repository variable DEPLOY_DIR"; exit 1; }
           cd "$DEPLOY_DIR"
           args=(--ref "$SHA")
           [ "$WITH_MON" = "true" ] && args+=(--with-monitoring)
+          [ "$CI_PASSED" = "true" ] && args+=(--skip-tests)
           bash scripts/deploy.sh "${args[@]}"
 
       - name: Upload deploy logs
