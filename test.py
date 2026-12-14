@@ -239,7 +239,7 @@ def cmd_analyze(a):
     out.mkdir(parents=True, exist_ok=True)
     md, stats = [], {}
     span = f"{df['slot_dt'].min():%Y-%m-%d %H:%M}Z -> {df['slot_dt'].max():%Y-%m-%d %H:%M}Z"
-    md += [f"# GDELT file-arrival profile", "", f"Slots {span}; sources: {sorted(df['source'].replace('', 'n/a').unique())}", ""]
+    md += ["# GDELT file-arrival profile", "", f"Slots {span}; sources: {sorted(df['source'].replace('', 'n/a').unique())}", ""]
 
     if a.ref_offset_min:
         md += [f"Lag reference: slot stamp {a.ref_offset_min:+g} min.", ""]

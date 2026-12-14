@@ -20,6 +20,22 @@ MENTIONS_KEY = [
 ]
 
 
+def find_new_rows(batch_df, existing_keys, key_cols: list, drop_exact_dupes: bool = False):
+    """The rows of batch_df whose key is not in existing_keys. Pure DataFrame logic (no table
+    access, no write), split out of dedup_and_append so it can be unit-tested on tiny fixtures.
+
+    The anti-join is null-safe (<=>), so a row with a NULL in a key column is still
+    recognised on re-ingest. drop_exact_dupes first removes rows that are identical in
+    EVERY column within the batch."""
+    if drop_exact_dupes:
+        batch_df = batch_df.dropDuplicates()
+    match = reduce(
+        lambda a, b: a & b,
+        [F.col(f"b.{c}").eqNullSafe(F.col(f"e.{c}")) for c in key_cols],
+    )
+    return batch_df.alias("b").join(existing_keys.alias("e"), match, "left_anti")
+
+
 def dedup_and_append(spark, batch_df, target_table: str, key_cols: list,
                      drop_exact_dupes: bool = False, cache_new_rows: bool = False):
     """Insert-only idempotency via an explicit left-anti join, since Iceberg's
@@ -39,15 +55,8 @@ def dedup_and_append(spark, batch_df, target_table: str, key_cols: list,
     """
     total_count = batch_df.count()
 
-    if drop_exact_dupes:
-        batch_df = batch_df.dropDuplicates()
-
     existing_keys = spark.table(target_table).select(*key_cols).distinct()
-    match = reduce(
-        lambda a, b: a & b,
-        [F.col(f"b.{c}").eqNullSafe(F.col(f"e.{c}")) for c in key_cols],
-    )
-    new_rows = batch_df.alias("b").join(existing_keys.alias("e"), match, "left_anti")
+    new_rows = find_new_rows(batch_df, existing_keys, key_cols, drop_exact_dupes)
 
     if cache_new_rows:
         new_rows = new_rows.persist(StorageLevel.MEMORY_AND_DISK)
@@ -140,3 +149,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

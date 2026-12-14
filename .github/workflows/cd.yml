@@ -1,0 +1,76 @@
+name: CD (local stack)
+
+# Deploys to the Docker stack on YOUR machine through a self-hosted GitHub runner.
+# One-time setup: GitHub repo -> Settings -> Actions -> Runners -> New self-hosted runner, install it
+# on the machine that runs the stack, and give it the label `lakehouse`.
+# Then (recommended) create an Environment called `local` with yourself as required reviewer, so a
+# deploy waits for your approval.
+#
+# Runs after CI has succeeded on a push to main, or by hand (Actions -> CD -> Run workflow).
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      with_monitoring:
+        description: "Also start Prometheus + Grafana"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-local
+  cancel-in-progress: false      # never interrupt a deploy half-way
+
+jobs:
+  deploy:
+    # Automatic deploys only for a CI run that
+    #   * succeeded,
+    #   * was started by a push (not the nightly schedule or a pull request: otherwise every night
+    #     leaves a pending approval, and a fork PR whose branch is called "main" would match too),
+    #   * belongs to this repository.
+    # A manual run is allowed on any branch you choose.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: [self-hosted, lakehouse]
+    environment: local
+    timeout-minutes: 30
+    steps:
+      # The runner's work directory is a throw-away checkout; the live stack lives in DEPLOY_DIR
+      # (set as a repository variable, e.g. /home/me/gdelt-lakehouse) so volumes and .env stay put.
+      - name: Deploy
+        shell: bash
+        env:
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # `a && b || c` is wrong here: when the input is false it falls through to 'true'.
+          # This form yields the input's value for a manual run and true for an automatic one.
+          WITH_MON: ${{ github.event_name != 'workflow_dispatch' || inputs.with_monitoring }}
+          # CI already linted and tested exactly this commit, so an automatic deploy does not repeat
+          # it on the host (which may have no Java / pytest / ruff). A manual run on an arbitrary
+          # branch has no such guarantee, so it keeps the tests.
+          CI_PASSED: ${{ github.event_name == 'workflow_run' }}
+          # minio/minio and minio/mc are gone from Docker Hub; CI's overlay builds both from source.
+          DEPLOY_COMPOSE_EXTRA: ci/docker-compose.ci.yml
+        run: |
+          test -n "$DEPLOY_DIR" || { echo "Set the repository variable DEPLOY_DIR"; exit 1; }
+          cd "$DEPLOY_DIR"
+          args=(--ref "$SHA")
+          [ "$WITH_MON" = "true" ] && args+=(--with-monitoring)
+          [ "$CI_PASSED" = "true" ] && args+=(--skip-tests)
+          bash scripts/deploy.sh "${args[@]}"
+
+      - name: Upload deploy logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-logs
+          path: ${{ vars.DEPLOY_DIR }}/logs/deploy_*/
+          if-no-files-found: ignore

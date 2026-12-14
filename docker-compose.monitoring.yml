@@ -1,0 +1,65 @@
+# Metrics stack: exporter -> Prometheus -> Grafana. Optional; start with `make monitoring-up`.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+#
+# Grafana: http://localhost:3001 (GRAFANA_ADMIN_USER / GRAFANA_ADMIN_PASSWORD, default admin / admin
+# -- change it in .env). Prometheus: http://localhost:9090. Exporter: http://localhost:9108/metrics
+services:
+  gdelt-exporter:
+    image: gdelt-dagster:latest          # same image as the Dagster code: it contains gdelt_pipeline
+    container_name: gdelt-exporter
+    entrypoint: ["python", "-m", "gdelt_pipeline.metrics_exporter"]
+    depends_on:
+      dagster-user-code: { condition: service_started }
+    environment:
+      CATALOG_URI: ${CATALOG_URI}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      SPARK_MASTER_UI: http://spark-master:8080
+      ALERT_IGNORE_SLOTS: ${ALERT_IGNORE_SLOTS:-}
+    ports:
+      - "9108:9108"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9108/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on: [gdelt-exporter]
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3001:3000"                       # 3000 is the Dagster UI
+    depends_on: [prometheus]
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+volumes:
+  prometheus_data:
+  grafana_data:

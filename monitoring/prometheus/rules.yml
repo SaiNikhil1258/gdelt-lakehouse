@@ -1,0 +1,33 @@
+# Rules are evaluated and shown in Prometheus (Alerts tab) and Grafana. E-mail/Slack delivery of
+# the same conditions is done by the Dagster health sensor; there is no Alertmanager here.
+groups:
+  - name: gdelt
+    rules:
+      - alert: ExporterSourceDown
+        expr: gdelt_exporter_source_up == 0
+        for: 10m
+        labels: { severity: high }
+        annotations:
+          summary: "Exporter cannot read {{ $labels.source }}"
+      - alert: BronzeStale
+        expr: gdelt_table_last_snapshot_age_seconds{table=~"bronze\\..*"} > 2400
+        for: 5m
+        labels: { severity: high }
+        annotations:
+          summary: "{{ $labels.table }} has had no write for over 40 minutes"
+      - alert: LandingSlotsMissing
+        expr: gdelt_landing_missing_slots > 0
+        for: 30m
+        labels: { severity: high }
+        annotations:
+          summary: "{{ $value }} missing {{ $labels.stream }} landing file(s)"
+      - alert: SparkNoWorkers
+        expr: gdelt_spark_alive_workers < 1
+        for: 5m
+        labels: { severity: high }
+      - alert: IcebergSmallFileGrowth
+        expr: gdelt_table_data_files > 5000
+        for: 1h
+        labels: { severity: medium }
+        annotations:
+          summary: "{{ $labels.table }} has {{ $value }} data files; is maintenance running?"

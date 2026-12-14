@@ -5,16 +5,25 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly on main (02:00 IST): catches upstream breakage (a vanished Docker image, a moved
+    # jar) even on days when nobody pushes.
+    - cron: "30 20 * * *"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Tier 1: fast, no Docker. Lint + unit tests (local Spark on tiny DataFrames).
+  # Tier 1: fast, no Docker stack. Lint + unit tests (local Spark on tiny DataFrames).
   lint-and-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: docker-compose.yml:ci/docker-compose.ci.yml
     steps:
       - uses: actions/checkout@v4
 
@@ -33,12 +42,41 @@ jobs:
       - name: Install dev dependencies
         run: pip install -r requirements-dev.txt
 
-      # Only catches real errors (syntax errors, undefined names). Tighten later.
-      - name: Lint
-        run: ruff check --select E9,F63,F7,F82 .
+      # Real errors only (syntax, undefined names, bare except, == None, redefinitions, ...).
+      # Not yet enabled because they still report findings: F401 (12 unused imports) and
+      # F841 (unused variables). Fix those, then add them here.
+      - name: Lint (Python)
+        run: ruff check --select E9,F63,F7,F82,F811,F541,E711,E712,E722,E741,B006 .
+
+      # ubuntu runners ship shellcheck. Error level only; warnings are a later clean-up.
+      - name: Lint (shell scripts)
+        run: shellcheck --severity=error scripts/*.sh
+
+      # Catches a broken docker-compose.yml (bad indentation, unknown keys) in 2 seconds
+      # instead of 15 minutes into the pipeline test. Unset optional variables only warn.
+      - name: Validate compose files
+        run: |
+          cp ci/ci.env .env
+          docker compose config -q
+          # the optional metrics stack must stay valid too, since `make deploy` starts it
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 
       - name: Unit tests
-        run: pytest -q
+        run: >
+          pytest -q
+          --cov=dagster/gdelt_pipeline --cov=spark/jobs --cov=scripts
+          --cov-report=term --cov-report=xml
+          --junitxml=pytest-report.xml
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            pytest-report.xml
+            coverage.xml
+          if-no-files-found: ignore
 
   # Tier 2: the real stack. Compose up, synthetic sample -> Bronze -> Silver -> Gold -> checks.
   pipeline-test:
@@ -77,3 +115,31 @@ jobs:
       - name: Shut down
         if: always()
         run: docker compose down -v || true
+
+  # If the nightly run fails, nobody is looking at a PR. Open (or comment on) an issue so
+  # GitHub e-mails you.
+  nightly-failure-issue:
+    needs: [lint-and-test, pipeline-test]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const title = "Nightly CI failed";
+            const body = `The scheduled run failed: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const open = await github.rest.issues.listForRepo({
+              ...context.repo, state: "open", labels: "ci-nightly",
+            });
+            if (open.data.length) {
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: open.data[0].number, body,
+              });
+            } else {
+              await github.rest.issues.create({
+                ...context.repo, title, body, labels: ["ci-nightly"],
+              });
+            }
+
