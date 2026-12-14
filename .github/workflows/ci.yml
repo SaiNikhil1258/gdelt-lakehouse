@@ -25,7 +25,7 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.yml:ci/docker-compose.ci.yml
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v5
         with:
@@ -87,7 +87,7 @@ jobs:
       # MinIO's Docker Hub images are gone; the override builds MinIO from source instead.
       COMPOSE_FILE: docker-compose.yml:ci/docker-compose.ci.yml
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Use the CI environment file
         run: cp ci/ci.env .env
