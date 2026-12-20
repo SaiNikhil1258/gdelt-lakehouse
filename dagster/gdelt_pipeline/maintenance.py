@@ -15,11 +15,10 @@ What it does, every day:
                  verification never sees a "missing" day that was removed on purpose.
                    * Bronze tables   DELETE rows older than the cut-off.
                    * landing bucket  remove events/mentions/gkg CSVs older than the cut-off.
-                   * Silver/Gold     nothing to do except one table: Silver and the two daily Gold
-                                     tables are rewritten in full from Bronze every cycle, so they
-                                     follow Bronze by themselves. gold.india_event_mention_counts
-                                     is upserted (MERGE) and never shrinks, so the events no
-                                     longer in Silver mentions are deleted from it.
+                   * Silver/Gold     nothing to do here: Silver and the two daily Gold tables are
+                                     rewritten in full from Bronze every cycle, and the Gold job
+                                     removes mention counts of events Silver no longer has, so
+                                     they all follow Bronze within one cycle.
   Then, per table:
   1. compact     Bronze only: merge the small files of CLOSED days (before today, UTC) into
                  target-size files. Today's partition is left alone, so it cannot collide
@@ -43,7 +42,6 @@ isolation, judging the health) is in plain functions with an injectable Spark.
 """
 import os
 import re
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Mapping, Optional, Sequence
@@ -78,10 +76,6 @@ COMPACT_COLUMN = {
 # Raw files the ingest job drops into the landing bucket: <stream>/<YYYYMMDDHHMMSS>.csv
 LANDING_BUCKET = "gdelt-landing"
 LANDING_KEY = re.compile(r"^(events|mentions|gkg)/(\d{14})\.csv$")
-# Derived table that is upserted, not rewritten: rows whose event is gone from Silver are dropped.
-MENTION_COUNTS = "gold.india_event_mention_counts"
-# How long to wait before retrying a step that lost a commit race with a live Silver/Gold run.
-RETRY_PAUSE_SECONDS = 120
 # A table whose oldest snapshot is more than this many days past the retention is "not expiring".
 EXPIRY_GRACE_DAYS = 2
 
@@ -126,7 +120,6 @@ class Step:
     table: str
     action: str          # "retain" | "compact" | "expire" | "orphans"
     sql: str
-    attempts: int = 1    # >1: try again after RETRY_PAUSE_SECONDS (commit race with a live run)
 
 
 @dataclass(frozen=True)
@@ -163,11 +156,6 @@ def build_plan(now: datetime, settings: Settings) -> List[Step]:
             # Old, closed days only, so it never touches the partition the live appends write to.
             steps.append(Step(table, "retain",
                               f"DELETE FROM {CATALOG}.{table} WHERE {column} < {utc_literal(cutoff)}"))
-        if cutoff and table == MENTION_COUNTS:
-            steps.append(Step(table, "retain", (
-                f"DELETE FROM {CATALOG}.{table} t WHERE NOT EXISTS ("
-                f"SELECT 1 FROM {CATALOG}.silver.mentions_enriched s "
-                f"WHERE s.GLOBALEVENTID = t.GLOBALEVENTID)"), attempts=2))
         if settings.compact and column:
             steps.append(Step(table, "compact", (
                 f"CALL {CATALOG}.system.rewrite_data_files(table => '{table}', "
@@ -197,21 +185,16 @@ def _detail(rows) -> str:
 
 
 def run_plan(spark, steps: Sequence[Step],
-             on_result: Optional[Callable[[StepResult], None]] = None,
-             sleep: Callable[[float], None] = time.sleep) -> List[StepResult]:
+             on_result: Optional[Callable[[StepResult], None]] = None) -> List[StepResult]:
     """Run every step. A failing step is recorded and the rest still run: one table that cannot
     be compacted must not stop snapshot expiry on the others."""
     results = []
     for step in steps:
-        for attempt in range(1, max(step.attempts, 1) + 1):
-            try:
-                result = StepResult(step.table, step.action, True, _detail(spark.sql(step.sql).collect()))
-            except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-                first_line = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
-                result = StepResult(step.table, step.action, False, f"{type(exc).__name__}: {first_line}")
-            if result.ok or attempt >= step.attempts:
-                break
-            sleep(RETRY_PAUSE_SECONDS)
+        try:
+            result = StepResult(step.table, step.action, True, _detail(spark.sql(step.sql).collect()))
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            first_line = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
+            result = StepResult(step.table, step.action, False, f"{type(exc).__name__}: {first_line}")
         results.append(result)
         if on_result:
             on_result(result)

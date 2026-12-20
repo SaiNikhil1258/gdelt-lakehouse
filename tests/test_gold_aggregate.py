@@ -4,9 +4,11 @@ from datetime import date
 import pytest
 
 from gold_aggregate import (
+    PRUNE_MENTION_COUNTS_SQL,
     compute_bilateral_sentiment,
     compute_mention_counts,
     compute_state_conflict,
+    merge_mention_counts,
 )
 from helpers import make_df
 
@@ -119,3 +121,35 @@ def test_mention_counts_are_full_totals_per_event(spark):
     assert rows[1]["running_avg_tone"] == pytest.approx(4.0)
     assert (rows[2]["total_mentions"], rows[2]["total_sources"]) == (1, 1)
     assert rows[2]["running_avg_tone"] == pytest.approx(-1.0)
+
+
+# --------------------------------------------------------------------------- mention-count upkeep
+class RecordingSpark:
+    """Silver comes from a real DataFrame; every SQL statement is recorded instead of run (no Iceberg here)."""
+
+    def __init__(self, real):
+        self.real, self.statements = real, []
+
+    def table(self, name):
+        assert name == "local.silver.mentions_enriched"
+        return self.real.createDataFrame(
+            [(1, "a", 1.0), (1, "b", 3.0), (2, "a", 2.0)],
+            "GLOBALEVENTID long, MentionSourceName string, MentionDocTone double")
+
+    def sql(self, statement):
+        self.statements.append(" ".join(statement.split()))
+
+
+def test_merge_is_followed_by_a_prune_of_events_silver_no_longer_has(spark):
+    rec = RecordingSpark(spark)
+    assert merge_mention_counts(rec) == 2                      # distinct events merged
+    assert len(rec.statements) == 2
+    assert rec.statements[0].startswith("MERGE INTO local.gold.india_event_mention_counts")
+    assert rec.statements[1] == " ".join(PRUNE_MENTION_COUNTS_SQL.split())
+
+
+def test_the_prune_statement_is_a_delete_keyed_on_the_event_id(spark):
+    parsed = spark._jsparkSession.sessionState().sqlParser().parsePlan(PRUNE_MENTION_COUNTS_SQL)
+    assert "Delete" in parsed.getClass().getSimpleName()
+    sql = " ".join(PRUNE_MENTION_COUNTS_SQL.split())
+    assert "NOT EXISTS" in sql and "local.silver.mentions_enriched" in sql and "s.GLOBALEVENTID = t.GLOBALEVENTID" in sql

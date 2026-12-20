@@ -186,17 +186,9 @@ def test_the_bronze_delete_can_not_reach_todays_partition():
     assert cut <= NOW.replace(hour=0, minute=0) - timedelta(days=1)
 
 
-def test_only_bronze_and_the_upserted_gold_table_get_a_retain_step():
-    """Silver and the two daily Gold tables are rewritten in full from Bronze, so they follow it."""
-    assert {s.table for s in retain_steps(plan())} == {
-        "bronze.events", "bronze.mentions", "bronze.gkg", m.MENTION_COUNTS}
-
-
-def test_mention_counts_lose_events_that_are_no_longer_in_silver_and_retry_once():
-    (step,) = [s for s in retain_steps(plan()) if s.table == m.MENTION_COUNTS]
-    assert "NOT EXISTS" in step.sql and "local.silver.mentions_enriched" in step.sql
-    assert "t.GLOBALEVENTID" in step.sql and "s.GLOBALEVENTID" in step.sql
-    assert step.attempts == 2
+def test_only_bronze_gets_a_retain_step():
+    """Silver and Gold follow Bronze by themselves (full rewrites, plus the Gold job's own prune)."""
+    assert {s.table for s in retain_steps(plan())} == {"bronze.events", "bronze.mentions", "bronze.gkg"}
 
 
 def test_retain_comes_first_so_compaction_and_expiry_work_on_what_is_left():
@@ -433,35 +425,6 @@ def test_maintain_reports_health_before_and_after_the_steps():
     report = m.maintain(spark, NOW, DEFAULT)
     assert set(report.before) == set(report.after) == set(m.TABLES)
     assert report.problems == [] and all(r.ok for r in report.results)
-
-
-class FlakySpark:
-    def __init__(self, fail_times):
-        self.fail_times, self.calls = fail_times, 0
-
-    def sql(self, statement):
-        self.calls += 1
-        if self.calls <= self.fail_times:
-            raise RuntimeError("Found conflicting files that can contain records matching the filter")
-        return Result()
-
-
-def test_a_step_with_attempts_is_retried_after_a_pause_and_then_succeeds():
-    spark, pauses = FlakySpark(1), []
-    (res,) = m.run_plan(spark, [m.Step("t", "retain", "DELETE ...", attempts=2)], sleep=pauses.append)
-    assert res.ok and spark.calls == 2 and pauses == [m.RETRY_PAUSE_SECONDS]
-
-
-def test_a_step_that_keeps_failing_is_reported_after_its_last_attempt():
-    spark, pauses = FlakySpark(5), []
-    (res,) = m.run_plan(spark, [m.Step("t", "retain", "DELETE ...", attempts=2)], sleep=pauses.append)
-    assert not res.ok and "conflicting files" in res.detail and spark.calls == 2 and len(pauses) == 1
-
-
-def test_an_ordinary_step_is_not_retried():
-    spark, pauses = FlakySpark(5), []
-    (res,) = m.run_plan(spark, [m.Step("t", "expire", "CALL ...")], sleep=pauses.append)
-    assert not res.ok and spark.calls == 1 and pauses == []
 
 
 # --------------------------------------------------------------------------- the job, run for real
