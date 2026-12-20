@@ -26,10 +26,14 @@ def build_events_india(bronze_events):
     )
 
 
+# Both tables are full recomputes from Bronze, so they are replaced in one commit with
+# overwrite(F.lit(True)), like the Gold daily tables. overwritePartitions() only replaces the
+# months that appear in the new data, so a month whose Bronze rows were deleted (the daily
+# retention job keeps only the last few days) would keep its old Silver rows forever.
 def transform_events_india(spark):
     silver_events = build_events_india(spark.table("local.bronze.events"))
     row_count = silver_events.count()
-    silver_events.writeTo("local.silver.events_india").overwritePartitions()
+    silver_events.writeTo("local.silver.events_india").overwrite(F.lit(True))
     return row_count
 
 
@@ -101,7 +105,7 @@ def transform_mentions_enriched(spark):
         spark.table("local.silver.events_india"),
     )
     row_count = silver_mentions.count()
-    silver_mentions.writeTo("local.silver.mentions_enriched").overwritePartitions()
+    silver_mentions.writeTo("local.silver.mentions_enriched").overwrite(F.lit(True))
     return row_count
 
 

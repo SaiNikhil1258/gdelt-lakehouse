@@ -70,6 +70,16 @@ def build_state_conflict(spark):
     return row_count
 
 
+# The MERGE below only adds and updates rows. An event that has left Silver (the retention job
+# trims Bronze, Silver follows, and the event's mentions go with it) would stay in this table
+# for ever, so after the MERGE the table is cut back to the events Silver still has mentions for.
+PRUNE_MENTION_COUNTS_SQL = """
+    DELETE FROM local.gold.india_event_mention_counts t
+    WHERE NOT EXISTS (
+        SELECT 1 FROM local.silver.mentions_enriched s WHERE s.GLOBALEVENTID = t.GLOBALEVENTID)
+"""
+
+
 def merge_mention_counts(spark):
     """Upsert against the FULL current total for each event -- not an additive
     delta. Silver is a full recompute, not incremental, so this MERGE must replace
@@ -93,6 +103,7 @@ def merge_mention_counts(spark):
             s.GLOBALEVENTID, s.total_mentions, s.total_sources, s.running_avg_tone, current_timestamp()
         )
     """)
+    spark.sql(PRUNE_MENTION_COUNTS_SQL)
 
     return agg.count()
 
