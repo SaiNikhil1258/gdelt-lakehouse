@@ -67,7 +67,7 @@ def test_only_bronze_is_compacted():
 
 
 def test_compaction_comes_before_expiry_for_the_same_table():
-    assert steps_for(plan(), "bronze.events") == ["retain", "compact", "expire"]
+    assert steps_for(plan(), "bronze.events") == ["compact", "expire"]
 
 
 def test_compaction_only_touches_closed_days_so_it_cannot_collide_with_live_appends():
@@ -109,7 +109,7 @@ def test_orphan_cleanup_is_off_by_default_and_uses_its_own_age_when_on():
 
 
 def test_statements_use_the_catalog_procedures_and_a_table_name_relative_to_the_catalog():
-    for s in plan(remove_orphans=True, retention_days=0):
+    for s in plan(remove_orphans=True):
         assert s.sql.startswith("CALL local.system.")
         assert f"table => '{s.table}'" in s.sql
         assert "local." not in s.sql.split("table =>", 1)[1]          # 'bronze.events', not 'local.bronze.events'
@@ -132,8 +132,7 @@ def test_statements_do_not_depend_on_the_current_time_zone_of_the_machine():
 # --------------------------------------------------------------------------- settings
 def test_settings_defaults():
     s = m.Settings.from_env({})
-    assert (s.retain_days, s.retain_last, s.compact, s.remove_orphans, s.orphan_days) == (1, 10, True, False, 3)
-    assert s.retention_days == 3
+    assert (s.retain_days, s.retain_last, s.compact, s.remove_orphans, s.orphan_days) == (3, 10, True, False, 3)
 
 
 def test_settings_overrides():
@@ -142,151 +141,14 @@ def test_settings_overrides():
     assert (s.retain_days, s.retain_last, s.compact, s.remove_orphans, s.orphan_days) == (7, 50, False, True, 5)
 
 
-@pytest.mark.parametrize("value, expected", [("0", 1), ("-4", 1), ("abc", 1), ("", 1)])
-def test_snapshot_retention_can_never_be_zero_or_negative(value, expected):
+@pytest.mark.parametrize("value, expected", [("0", 1), ("-4", 1), ("abc", 3), ("", 3)])
+def test_retention_can_never_be_zero_or_negative(value, expected):
     assert m.Settings.from_env({"MAINT_SNAPSHOT_RETAIN_DAYS": value}).retain_days == expected
 
 
 def test_orphan_cleanup_needs_an_explicit_true():
     for value in ("", "yes", "1", "false"):
         assert not m.Settings.from_env({"MAINT_REMOVE_ORPHANS": value}).remove_orphans
-
-
-# --------------------------------------------------------------------------- data retention
-def retain_steps(steps):
-    return [s for s in steps if s.action == "retain"]
-
-
-def test_cutoff_is_the_start_of_the_day_n_days_back():
-    assert m.retention_cutoff(NOW, m.Settings(retention_days=3)) == datetime(2026, 10, 18, tzinfo=UTC)
-    assert m.retention_cutoff(NOW, m.Settings(retention_days=1)) == datetime(2026, 10, 20, tzinfo=UTC)
-
-
-def test_cutoff_follows_the_utc_day_not_the_local_one():
-    late_ist = datetime(2026, 10, 21, 2, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))   # 20 Oct 20:30 UTC
-    assert m.retention_cutoff(late_ist, m.Settings(retention_days=3)) == datetime(2026, 10, 17, tzinfo=UTC)
-
-
-def test_retention_off_means_no_retain_steps_and_no_cutoff():
-    off = m.Settings(retention_days=0)
-    assert m.retention_cutoff(NOW, off) is None
-    assert retain_steps(m.build_plan(NOW, off)) == []
-
-
-def test_bronze_rows_before_the_cutoff_are_deleted_on_each_tables_own_column():
-    by_table = {s.table: s.sql for s in retain_steps(plan())}
-    cut = "TIMESTAMP '2026-10-18 00:00:00+00:00'"
-    assert by_table["bronze.events"] == f"DELETE FROM local.bronze.events WHERE date_added_ts < {cut}"
-    assert by_table["bronze.mentions"] == f"DELETE FROM local.bronze.mentions WHERE mention_ts < {cut}"
-    assert by_table["bronze.gkg"] == f"DELETE FROM local.bronze.gkg WHERE gkg_ts < {cut}"
-
-
-def test_the_bronze_delete_can_not_reach_todays_partition():
-    cut = m.retention_cutoff(NOW, DEFAULT)
-    assert cut <= NOW.replace(hour=0, minute=0) - timedelta(days=1)
-
-
-def test_only_bronze_gets_a_retain_step():
-    """Silver and Gold follow Bronze by themselves (full rewrites, plus the Gold job's own prune)."""
-    assert {s.table for s in retain_steps(plan())} == {"bronze.events", "bronze.mentions", "bronze.gkg"}
-
-
-def test_retain_comes_first_so_compaction_and_expiry_work_on_what_is_left():
-    for table in m.COMPACT_COLUMN:
-        assert steps_for(plan(), table)[0] == "retain"
-
-
-def test_retention_delete_statements_parse_as_spark_sql(spark):
-    """The statements are not run (no Iceberg here) but must at least be valid Spark SQL."""
-    for step in retain_steps(plan()):
-        parsed = spark._jsparkSession.sessionState().sqlParser().parsePlan(step.sql)
-        assert "Delete" in parsed.getClass().getSimpleName(), step.sql
-
-
-def test_the_deleted_rows_are_the_ones_before_the_cutoff(spark):
-    where = re.search(r"WHERE (.*)$", [s for s in retain_steps(plan()) if s.table == "bronze.gkg"][0].sql).group(1)
-    df = spark.createDataFrame([(datetime(2026, 10, 17, 23, 59),), (datetime(2026, 10, 18, 0, 0),)], "gkg_ts timestamp")
-    assert [r[0] for r in df.where(where).collect()] == [datetime(2026, 10, 17, 23, 59)]
-
-
-def test_retention_setting_defaults_overrides_and_off_switch():
-    assert m.Settings.from_env({}).retention_days == 3
-    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "5"}).retention_days == 5
-    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "0"}).retention_days == 0
-    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "-2"}).retention_days == 0
-    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "abc"}).retention_days == 3
-
-
-def test_retention_is_never_shorter_than_the_verification_lookback():
-    env = {"MAINT_RETENTION_DAYS": "2", "VERIFY_LOOKBACK_DAYS": "5"}
-    assert m.Settings.from_env(env).retention_days == 5
-    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "0", "VERIFY_LOOKBACK_DAYS": "5"}).retention_days == 0
-
-
-# --------------------------------------------------------------------------- landing bucket
-class FakeS3:
-    """Just enough of a boto3 client: a paginator over the keys, and delete_objects."""
-    def __init__(self, keys, errors=None, fail_list=False):
-        self.keys, self.deleted, self.errors, self.fail_list = list(keys), [], errors, fail_list
-
-    def get_paginator(self, name):
-        assert name == "list_objects_v2"
-        outer = self
-
-        class Paginator:
-            def paginate(self, Bucket, Prefix):
-                if outer.fail_list:
-                    raise RuntimeError("connection refused")
-                matching = [k for k in outer.keys if k.startswith(Prefix)]
-                for i in range(0, max(len(matching), 1), 2):       # tiny pages, to exercise paging
-                    yield {"Contents": [{"Key": k} for k in matching[i:i + 2]]} if matching else {}
-        return Paginator()
-
-    def delete_objects(self, Bucket, Delete):
-        self.deleted += [o["Key"] for o in Delete["Objects"]]
-        return {"Errors": self.errors} if self.errors else {}
-
-
-CUT = datetime(2026, 10, 18, tzinfo=UTC)
-
-
-def test_only_old_files_in_the_known_shape_are_selected():
-    keys = ["events/20261017234500.csv", "events/20261018000000.csv", "mentions/20261010000000.csv",
-            "gkg/20260101000000.csv", "events/notes.txt", "other/20260101000000.csv",
-            "events/20261017234500.csv.bak", "events/2026101723450.csv", "events/"]
-    assert m.landing_keys_before(keys, CUT) == [
-        "events/20261017234500.csv", "mentions/20261010000000.csv", "gkg/20260101000000.csv"]
-
-
-def test_prune_deletes_the_old_files_and_reports_the_counts():
-    s3 = FakeS3(["events/20261017000000.csv", "events/20261019000000.csv", "mentions/20261001000000.csv",
-                 "gkg/20261018000000.csv", "gkg/20260930000000.csv"])
-    result = REAL_PRUNE(s3, CUT)
-    assert result.ok and result.action == "retain" and result.table == "s3://gdelt-landing"
-    assert sorted(s3.deleted) == ["events/20261017000000.csv", "gkg/20260930000000.csv", "mentions/20261001000000.csv"]
-    assert result.detail.startswith("deleted 3 of 5 files")
-
-
-def test_prune_with_nothing_old_deletes_nothing():
-    s3 = FakeS3(["events/20261019000000.csv"])
-    assert REAL_PRUNE(s3, CUT).ok and s3.deleted == []
-
-
-def test_prune_deletes_in_batches_of_a_thousand():
-    s3 = FakeS3([f"events/2026100{d}{h:02d}0000.csv" for d in range(1, 3) for h in range(24)] * 30)
-    calls = []
-    original = s3.delete_objects
-    s3.delete_objects = lambda Bucket, Delete: (calls.append(len(Delete["Objects"])), original(Bucket, Delete))[1]
-    assert REAL_PRUNE(s3, CUT).ok
-    assert calls == [1000, 440]
-
-
-def test_prune_reports_a_delete_error_and_a_listing_error_instead_of_crashing():
-    bad = REAL_PRUNE(FakeS3(["events/20260101000000.csv"],
-                                 errors=[{"Key": "events/20260101000000.csv", "Message": "denied"}]), CUT)
-    assert not bad.ok and "denied" in bad.detail
-    down = REAL_PRUNE(FakeS3([], fail_list=True), CUT)
-    assert not down.ok and "connection refused" in down.detail
 
 
 # --------------------------------------------------------------------------- running a plan
@@ -317,7 +179,7 @@ class FakeSpark:
 
 
 def test_steps_run_in_order_and_report_the_procedure_output():
-    steps = plan(compact=False, retention_days=0)[:2]
+    steps = plan(compact=False)[:2]
     spark = FakeSpark(rows_for={"expire_snapshots(table => 'bronze.events'": [Row(deleted_data_files_count=7, deleted_manifest_files_count=2)]})
     results = m.run_plan(spark, steps)
     assert spark.statements == [s.sql for s in steps]
@@ -360,7 +222,7 @@ class HealthSpark:
         self.per_table, self.unreadable = per_table or {}, unreadable
 
     def sql(self, statement):
-        if statement.startswith(("CALL", "DELETE")):
+        if statement.startswith("CALL"):
             return Result()
         table = re.search(r"local\.([\w.]+?)\.(files|snapshots)", statement).group(1)
         if table in self.unreadable:
@@ -396,7 +258,7 @@ def test_oldest_snapshot_far_past_the_retention_means_expiry_is_not_working():
 
 
 def test_a_little_past_the_retention_is_tolerated():
-    assert m.evaluate_health({"t": h(snapshots=400, oldest=NOW - timedelta(days=2))}, NOW, DEFAULT) == []
+    assert m.evaluate_health({"t": h(snapshots=400, oldest=NOW - timedelta(days=4))}, NOW, DEFAULT) == []
 
 
 def test_an_idle_table_with_only_the_kept_snapshots_is_not_a_problem():
@@ -436,16 +298,6 @@ class FakeSparkResource(ConfigurableResource):
         pass
 
 
-REAL_PRUNE = m.prune_landing
-
-
-@pytest.fixture(autouse=True)
-def no_real_minio(monkeypatch):
-    """Retention is on by default, so every job run would reach for MinIO. Default: a landing prune that succeeds."""
-    calls.clear()
-    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", True, "deleted 0 of 0 files"))
-
-
 def run_job(monkeypatch, report):
     monkeypatch.setattr(m, "maintain", lambda spark, now, settings, on_result=None: report)
     test_defs = Definitions(jobs=[m.maintenance_job], resources={"spark": FakeSparkResource()})
@@ -468,37 +320,6 @@ def test_job_fails_with_a_readable_message_when_a_step_failed(monkeypatch):
     assert not out.success
     failure = [e for e in out.all_events if e.event_type == DagsterEventType.STEP_FAILURE][0]
     assert "silver.events_india expire: RuntimeError: nope" in failure.event_specific_data.error.message
-
-
-def patch_landing(monkeypatch, result):
-    import gdelt_pipeline.gdelt_fetch as fetch
-    monkeypatch.setattr(fetch, "s3_client", lambda: "client")
-    monkeypatch.setattr(m, "prune_landing", lambda client, cutoff, bucket=m.LANDING_BUCKET: (
-        calls.append((client, cutoff)), result)[1])
-
-
-calls = []
-
-
-def test_job_prunes_the_landing_bucket_with_the_retention_cutoff(monkeypatch):
-    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", True, "deleted 2 of 9 files"))
-    assert run_job(monkeypatch, good_report()).success
-    (client, cutoff), = calls
-    assert client == "client" and cutoff == m.retention_cutoff(datetime.now(UTC), DEFAULT)
-
-
-def test_job_fails_when_the_landing_prune_fails(monkeypatch):
-    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", False, "RuntimeError: denied"))
-    out = run_job(monkeypatch, good_report())
-    assert not out.success
-    failure = [e for e in out.all_events if e.event_type == DagsterEventType.STEP_FAILURE][0]
-    assert "s3://gdelt-landing retain: RuntimeError: denied" in failure.event_specific_data.error.message
-
-
-def test_job_leaves_the_landing_bucket_alone_when_retention_is_off(monkeypatch):
-    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", True, "x"))
-    monkeypatch.setenv("MAINT_RETENTION_DAYS", "0")
-    assert run_job(monkeypatch, good_report()).success and calls == []
 
 
 def test_job_fails_when_expiry_is_not_working(monkeypatch):

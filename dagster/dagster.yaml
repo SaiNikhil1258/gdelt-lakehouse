@@ -65,8 +65,7 @@ run_launcher:
       - VERIFY_LOOKBACK_DAYS=3
       - VERIFY_MAX_MISSING_SLOTS=0
       - VERIFY_MAX_MALFORMED_GKG=10
-      - MAINT_RETENTION_DAYS=3
-      - MAINT_SNAPSHOT_RETAIN_DAYS=1
+      - MAINT_SNAPSHOT_RETAIN_DAYS=3
       - MAINT_RETAIN_LAST=10
       - MAINT_COMPACT=true
       - MAINT_REMOVE_ORPHANS=false
@@ -84,3 +83,4 @@ run_launcher:
       volumes:
         # named volume -- fine for ephemeral containers too
         - "spark_jars:/opt/iceberg-jars:ro"
+
