@@ -1,5 +1,6 @@
 from dagster import asset, AssetExecutionContext, Config, RetryPolicy, Backoff, Jitter, AutomationCondition
 from .resources import IcebergSparkResource
+from .gdelt_catchup import catch_up, catchup_settings
 from .gdelt_fetch import get_latest_timestamps, s3_client, fetch_and_upload
 from .ingestion_logic import (
     ingest_events_batch, ingest_mentions_batch, ingest_gkg_batch,
@@ -7,34 +8,40 @@ from .ingestion_logic import (
     build_bilateral_sentiment, build_state_conflict, merge_mention_counts,
 )
 
-# Events/Mentions: 99.9% arrive within 8 min of slot per the arrival analysis -- a short,
-# fast retry is correct here. No reason to wait on GKG's much longer tail.
+# Events/Mentions: 99.9% arrive within 8 min of slot per the arrival analysis. A slot that is
+# not there yet is no longer retried inside the run: it is picked up by the next cycle
+# (gdelt_catchup), so this policy only covers real errors (network, Spark).
 FAST_RETRY = RetryPolicy(max_retries=3, delay=20, backoff=Backoff.EXPONENTIAL, jitter=Jitter.PLUS_MINUS)
 RETRY = RetryPolicy(max_retries=3, delay=30, backoff=Backoff.EXPONENTIAL, jitter=Jitter.PLUS_MINUS)
 
 
+def _ingest_stream(context, spark, stream, table, ts_column, ingest):
+    """Fetch and ingest every slot of `stream` that Bronze is missing (see gdelt_catchup)."""
+    latest = get_latest_timestamps()[stream]
+    hours, max_slots = catchup_settings()
+    session = spark.get_spark()
+    try:
+        result = catch_up(session, s3_client(), stream, latest, table=table, ts_column=ts_column,
+                          ingest=ingest, hours=hours, max_slots=max_slots)
+    finally:
+        session.stop()
+    context.add_output_metadata({
+        "latest_in_manifest": latest, "ingested_slots": ", ".join(sorted(result.ingested)) or "none",
+        "not_published_yet": ", ".join(sorted(result.skipped)) or "none",
+        "deferred_to_next_cycle": result.deferred,
+        "new_rows": result.new_rows, "batch_rows": result.batch_rows})
+    if result.skipped:
+        context.log.warning(f"{stream}: GDELT has not published {sorted(result.skipped)} yet; tried again next cycle")
+
+
 @asset(retry_policy=FAST_RETRY)
 def bronze_events(context: AssetExecutionContext, spark: IcebergSparkResource):
-    ts = get_latest_timestamps()["events"]
-    ok = fetch_and_upload(ts, "events", s3_client(), max_retries=3, backoff_base=20)
-    if not ok:
-        raise Exception(f"events file missing for {ts}")
-    session = spark.get_spark()
-    new_rows, total_rows = ingest_events_batch(session, f"s3a://gdelt-landing/events/{ts}.csv")
-    context.add_output_metadata({"timestamp": ts, "new_rows": new_rows, "batch_rows": total_rows})
-    session.stop()
+    _ingest_stream(context, spark, "events", "local.bronze.events", "date_added_ts", ingest_events_batch)
 
 
 @asset(retry_policy=FAST_RETRY)
 def bronze_mentions(context: AssetExecutionContext, spark: IcebergSparkResource):
-    ts = get_latest_timestamps()["mentions"]
-    ok = fetch_and_upload(ts, "mentions", s3_client(), max_retries=3, backoff_base=20)
-    if not ok:
-        raise Exception(f"mentions file missing for {ts}")
-    session = spark.get_spark()
-    new_rows, total_rows = ingest_mentions_batch(session, f"s3a://gdelt-landing/mentions/{ts}.csv")
-    context.add_output_metadata({"timestamp": ts, "new_rows": new_rows, "batch_rows": total_rows})
-    session.stop()
+    _ingest_stream(context, spark, "mentions", "local.bronze.mentions", "mention_ts", ingest_mentions_batch)
 
 
 class GkgIngestConfig(Config):
