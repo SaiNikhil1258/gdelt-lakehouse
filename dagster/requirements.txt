@@ -5,5 +5,5 @@ dagster-postgres==0.24.12
 dagster-docker==0.24.12
 pyspark==3.5.3
 requests==2.32.3
-boto3==1.35.36
+boto3==1.45.3
 sqlalchemy<2.1
