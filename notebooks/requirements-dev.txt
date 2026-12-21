@@ -1,9 +1,9 @@
-pyspark==3.5.3
-boto3==1.35.36
-requests==2.32.3
-pytest>=8,<9
-pytest-cov>=5
-ruff>=0.6
+pyspark==4.3.0
+boto3==1.45.3
+requests==2.34.2
+pytest>=9.2.0,<10
+pytest-cov>=7.1.0
+ruff>=0.17.8
 # The Dagster tests (sensors, definitions, monitoring) import the pipeline package, so the
 # same version as dagster/requirements.txt is needed here.
 dagster==1.8.12
