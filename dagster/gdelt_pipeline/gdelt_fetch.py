@@ -12,6 +12,7 @@ import boto3
 MANIFEST_URL = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
 
 BASE_URL = "http://data.gdeltproject.org/gdeltv2"
+LANDING_BUCKET = "gdelt-landing"
 
 STREAM_SUFFIX = {
     "events": "export.CSV.zip",
@@ -62,7 +63,7 @@ def fetch_and_upload(
         with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
             data = z.read(z.namelist()[0])
         client.put_object(
-            Bucket="gdelt-landing", Key=f"{stream}/{timestamp}.csv", Body=data
+            Bucket=LANDING_BUCKET, Key=f"{stream}/{timestamp}.csv", Body=data
         )
         return True
     return False
