@@ -47,7 +47,7 @@ docker compose up -d --build spark-worker
 ready=0
 for _ in $(seq 1 60); do
   workers=$(curl -sf http://localhost:8080/json/ 2>/dev/null \
-    | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["aliveworkers"]))' 2>/dev/null || echo 0)
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["aliveworkers"])' 2>/dev/null || echo 0)
   if curl -sf http://localhost:8181/v1/config > /dev/null && [ "$workers" -ge 1 ]; then
     ready=1
     break
