@@ -51,6 +51,19 @@ services:
     networks: [lakehouse-net]
 
   # ─────────────── Shared Iceberg client jars (one download, no drift) ───────────────
+  # Runs on every `docker compose up` (services wait for it with service_completed_successfully), so
+  # it must be cheap when nothing changed: a jar that is already in the volume is NOT downloaded
+  # again. File names contain the version, so bumping a version in .env fetches just the new jar.
+  # Old-version jars are not deleted (remove them from the spark_jars volume by hand if a bump
+  # leaves two versions of the same library on the classpath).
+  # Each download goes to <name>.part and is renamed only when curl succeeds, so an interrupted
+  # download can never be mistaken for a finished jar (the check is "file exists and is not empty").
+  # curl -f: an HTTP error (404, 503 from Maven) fails the command instead of saving the error page
+  # as a ".jar". --retry/--retry-all-errors ride out short network hiccups (needs curl >= 7.71;
+  # curlimages/curl:8.10.1 is fine).
+  # The && chain stops at the first failure, so the container exits non-zero and every service with
+  # `condition: service_completed_successfully` on jar-fetcher refuses to start.
+  # ($$ is Compose's escape for a literal $, so $$1 and $$2 are the shell function's arguments.)
   jar-fetcher:
     image: curlimages/curl:8.10.1
     container_name: jar-fetcher
@@ -64,13 +77,18 @@ services:
       AWS_SDK_V2_BUNDLE_VERSION: ${AWS_SDK_V2_BUNDLE_VERSION}
     entrypoint: >
       /bin/sh -c "
-      curl -sL -o /opt/iceberg-jars/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar
+      get() {
+      [ -s /opt/iceberg-jars/$$1 ] && { echo have $$1; return 0; };
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /opt/iceberg-jars/$$1.part $$2 &&
+      mv /opt/iceberg-jars/$$1.part /opt/iceberg-jars/$$1 && echo fetched $$1;
+      };
+      get iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar
       https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/${ICEBERG_VERSION}/iceberg-spark-runtime-3.5_2.12-${ICEBERG_VERSION}.jar &&
-      curl -sL -o /opt/iceberg-jars/hadoop-aws-${HADOOP_AWS_VERSION}.jar
+      get hadoop-aws-${HADOOP_AWS_VERSION}.jar
       https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/${HADOOP_AWS_VERSION}/hadoop-aws-${HADOOP_AWS_VERSION}.jar &&
-      curl -sL -o /opt/iceberg-jars/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar
+      get aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar
       https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/${AWS_SDK_BUNDLE_VERSION}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar &&
-      curl -sL -o /opt/iceberg-jars/awssdk-bundle-${AWS_SDK_V2_BUNDLE_VERSION}.jar
+      get awssdk-bundle-${AWS_SDK_V2_BUNDLE_VERSION}.jar
       https://repo1.maven.org/maven2/software/amazon/awssdk/bundle/${AWS_SDK_V2_BUNDLE_VERSION}/bundle-${AWS_SDK_V2_BUNDLE_VERSION}.jar &&
       echo 'Iceberg client jars ready.'
       "
@@ -1647,74 +1665,60 @@ scripts/deploy.sh
 #   bash scripts/deploy.sh --with-monitoring    also (re)start Prometheus + Grafana
 #   bash scripts/deploy.sh --skip-tests         skip lint + unit tests before building
 #   bash scripts/deploy.sh --dry-run            print what would happen, change nothing
+#   bash scripts/deploy.sh --force              deploy even if a backfill is running
+#
+# Environment:
+#   DEPLOY_COMPOSE_EXTRA="ci/docker-compose.ci.yml"   extra compose files layered after the others
+#                                                     (the source-built MinIO, while Docker Hub has none)
+#   DEPLOY_WAIT_SECONDS=300                           how long to wait for the stack to become healthy
 #
 # What it does, in order:
 #   1. refuses to run on a dirty working tree (so a rollback can never lose uncommitted work)
-#   2. optional: fast-forwards to --ref (never a merge, never a force)
+#      and while a backfill Spark application is running (a rebuild would kill it half-way)
+#   2. optional: fast-forwards to --ref (never a merge, never a force) and checks HEAD is
+#      exactly that ref afterwards
 #   3. lint + unit tests (unless --skip-tests)
 #   4. remembers the running commit, builds and starts the stack: docker compose up -d --build
 #   5. waits until the catalog answers, a Spark worker is registered, the Dagster UI answers and
 #      the code location loads
 #   6. on any failure: checks out the remembered commit, rebuilds and starts it, exits 1
 # Data (MinIO, Postgres volumes) is never touched. Logs: logs/deploy_<time>/
+#
+# Everything below is inside functions and the script ends with `main "$@"; exit $?`. Bash reads a
+# script while it runs, so a plain top-level script that `git merge`s a new version of ITSELF
+# half-way through can carry on with a mix of old and new lines. Parsing main() completely
+# before running it avoids that.
 set -uo pipefail
-cd "$(dirname "$0")/.."
 
-REF=""; WITH_MON=0; SKIP_TESTS=0; DRY=0
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --ref) REF="${2:?--ref needs a value}"; shift 2 ;;
-    --with-monitoring) WITH_MON=1; shift ;;
-    --skip-tests) SKIP_TESTS=1; shift ;;
-    --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
-    *) echo "unknown option: $1"; exit 2 ;;
-  esac
-done
+SPARK_UI="${SPARK_MASTER_UI:-http://localhost:8080}"
+BACKFILL_APP="gdelt-backfill-ingest"       # appName in spark/jobs/backfill_ingest.py
 
-LOGDIR="logs/deploy_$(date +%Y%m%d_%H%M%S)"
-WAIT_SECONDS="${DEPLOY_WAIT_SECONDS:-300}"
-FILES=(-f docker-compose.yml)
-[[ $WITH_MON -eq 1 ]] && FILES+=(-f docker-compose.monitoring.yml)
-compose() { docker compose "${FILES[@]}" "$@"; }
+# Absolute path, resolved before main() does `cd`, so --help and the cd below work however the
+# script was called (relative path, symlink, from another directory).
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+
+usage() { sed -n '2,/^set -/{/^set -/!p}' "$SCRIPT_PATH"; }
+
 step() { printf '\n=== %s ===\n' "$1"; }
+compose() { docker compose "${FILES[@]}" "$@"; }
 run() { if [[ $DRY -eq 1 ]]; then echo "[dry-run] $*"; else "$@"; fi; }
 
-step "Preflight"
-git rev-parse --is-inside-work-tree > /dev/null 2>&1 || { echo "FAIL: not a git checkout"; exit 1; }
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-  echo "FAIL: uncommitted changes in tracked files. Commit or stash them first."; exit 1
-fi
-[[ -f .env ]] || { echo "FAIL: .env is missing (copy ci/ci.env or create it)"; exit 1; }
-PREVIOUS="$(git rev-parse HEAD)"
-echo "running commit: $PREVIOUS"
-mkdir -p "$LOGDIR"
-
-if [[ -n "$REF" ]]; then
-  step "Fast-forward to $REF"
-  run git fetch --quiet origin || { echo "FAIL: git fetch"; exit 1; }
-  run git merge --ff-only "$REF" || { echo "FAIL: $REF is not a fast-forward of HEAD"; exit 1; }
-fi
-TARGET="$(git rev-parse HEAD)"
-echo "deploying commit: $TARGET"
-
-if [[ $SKIP_TESTS -eq 0 ]]; then
-  step "Lint and unit tests"
-  if ! run make lint test > "$LOGDIR/tests.log" 2>&1; then
-    tail -n 25 "$LOGDIR/tests.log" | cut -c1-200
-    echo "FAIL: tests failed, nothing was deployed. Log: $LOGDIR/tests.log"
-    [[ "$TARGET" != "$PREVIOUS" ]] && git reset --hard --quiet "$PREVIOUS" && echo "checkout restored to $PREVIOUS"
-    exit 1
-  fi
-  echo "ok"
-fi
+# 0 (true) when a backfill Spark application is running. An unreachable master (stack down, first
+# deploy) counts as "no backfill".
+backfill_running() {
+  curl -sf --max-time 5 "$SPARK_UI/json/" 2> /dev/null \
+    | python3 -c '
+import json, sys
+apps = json.load(sys.stdin).get("activeapps", [])
+sys.exit(0 if any(a.get("name") == sys.argv[1] for a in apps) else 1)' "$BACKFILL_APP" 2> /dev/null
+}
 
 # wait_healthy: 0 when the stack is usable, 1 after WAIT_SECONDS
 wait_healthy() {
   local deadline=$((SECONDS + WAIT_SECONDS)) workers
   while [[ $SECONDS -lt $deadline ]]; do
     workers=$(curl -sf http://localhost:8080/json/ 2> /dev/null \
-      | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["aliveworkers"]))' 2> /dev/null || echo 0)
+      | python3 -c 'import json,sys; w=json.load(sys.stdin)["aliveworkers"]; print(w if isinstance(w,int) else len(w))' 2> /dev/null || echo 0)
     if curl -sf http://localhost:8181/v1/config > /dev/null \
       && [[ "$workers" -ge 1 ]] \
       && curl -sf http://localhost:3000/server_info > /dev/null \
@@ -1727,45 +1731,113 @@ wait_healthy() {
   return 1
 }
 
-step "Build and start"
-if [[ $DRY -eq 1 ]]; then
-  echo "[dry-run] docker compose ${FILES[*]} up -d --build"
-  echo "[dry-run] wait up to ${WAIT_SECONDS}s for catalog, Spark worker, Dagster UI, code location"
-  echo "DRY RUN: nothing changed."
-  exit 0
-fi
-if compose up -d --build > "$LOGDIR/up.log" 2>&1 && { step "Waiting for the stack to be healthy"; wait_healthy; }; then
-  step "Post-deploy health report"
-  compose exec -T dagster-user-code python -m gdelt_pipeline.health_cli 2>&1 | tee "$LOGDIR/health.log" | cut -c1-200
-  printf '\nDEPLOY OK: %s (was %s). Logs in %s\n' "$TARGET" "$PREVIOUS" "$LOGDIR"
-  exit 0
-fi
+main() {
+  cd "$(dirname "$SCRIPT_PATH")/.." || exit 1
 
-step "FAILED: rolling back to $PREVIOUS"
-tail -n 15 "$LOGDIR/up.log" | cut -c1-200
-compose ps -a > "$LOGDIR/ps_failed.log" 2>&1
-compose logs --no-color --tail=100 > "$LOGDIR/logs_failed.log" 2>&1
-if [[ "$TARGET" == "$PREVIOUS" ]]; then
-  echo "The failing version is the one that was already deployed; there is nothing older to roll back to."
-  echo "See $LOGDIR/logs_failed.log"
+  REF=""; WITH_MON=0; SKIP_TESTS=0; DRY=0; FORCE=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ref) REF="${2:?--ref needs a value}"; shift 2 ;;
+      --with-monitoring) WITH_MON=1; shift ;;
+      --skip-tests) SKIP_TESTS=1; shift ;;
+      --dry-run) DRY=1; shift ;;
+      --force) FORCE=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "unknown option: $1"; exit 2 ;;
+    esac
+  done
+
+  LOGDIR="logs/deploy_$(date +%Y%m%d_%H%M%S)"
+  WAIT_SECONDS="${DEPLOY_WAIT_SECONDS:-300}"
+  FILES=(-f docker-compose.yml)
+  [[ $WITH_MON -eq 1 ]] && FILES+=(-f docker-compose.monitoring.yml)
+  # Extra compose files layered last (space-separated, relative to the repo root).
+  local extra
+  for extra in ${DEPLOY_COMPOSE_EXTRA:-}; do
+    [[ -f "$extra" ]] || { echo "FAIL: DEPLOY_COMPOSE_EXTRA file not found: $extra"; exit 1; }
+    FILES+=(-f "$extra")
+  done
+
+  step "Preflight"
+  git rev-parse --is-inside-work-tree > /dev/null 2>&1 || { echo "FAIL: not a git checkout"; exit 1; }
+  if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "FAIL: uncommitted changes in tracked files. Commit or stash them first."; exit 1
+  fi
+  [[ -f .env ]] || { echo "FAIL: .env is missing (copy ci/ci.env or create it)"; exit 1; }
+  if [[ $FORCE -eq 0 ]] && backfill_running; then
+    echo "FAIL: a backfill Spark application ($BACKFILL_APP) is running. Rebuilding the stack would"
+    echo "      kill it half-way. Wait for it, or pass --force."
+    exit 1
+  fi
+  PREVIOUS="$(git rev-parse HEAD)"
+  echo "running commit: $PREVIOUS"
+  mkdir -p "$LOGDIR"
+
+  if [[ -n "$REF" ]]; then
+    step "Fast-forward to $REF"
+    run git fetch --quiet origin || { echo "FAIL: git fetch"; exit 1; }
+    run git merge --ff-only "$REF" || { echo "FAIL: $REF is not a fast-forward of HEAD"; exit 1; }
+    if [[ $DRY -eq 0 ]]; then
+      # `merge --ff-only` also succeeds as "already up to date" when REF is an OLDER commit than HEAD,
+      # which would deploy something other than what was asked for.
+      WANTED="$(git rev-parse --verify --quiet "$REF^{commit}")" || { echo "FAIL: cannot resolve $REF"; exit 1; }
+      if [[ "$(git rev-parse HEAD)" != "$WANTED" ]]; then
+        echo "FAIL: HEAD is $(git rev-parse --short HEAD) but $REF is $(git rev-parse --short "$WANTED")."
+        echo "      HEAD is ahead of (or diverged from) $REF; refusing to deploy a different commit."
+        exit 1
+      fi
+    fi
+  fi
+  TARGET="$(git rev-parse HEAD)"
+  echo "deploying commit: $TARGET"
+
+  if [[ $SKIP_TESTS -eq 0 ]]; then
+    step "Lint and unit tests"
+    if ! run make lint test > "$LOGDIR/tests.log" 2>&1; then
+      tail -n 25 "$LOGDIR/tests.log" | cut -c1-200
+      echo "FAIL: tests failed, nothing was deployed. Log: $LOGDIR/tests.log"
+      [[ "$TARGET" != "$PREVIOUS" ]] && git reset --hard --quiet "$PREVIOUS" && echo "checkout restored to $PREVIOUS"
+      exit 1
+    fi
+    echo "ok"
+  fi
+
+  step "Build and start"
+  if [[ $DRY -eq 1 ]]; then
+    echo "[dry-run] docker compose ${FILES[*]} up -d --build"
+    echo "[dry-run] wait up to ${WAIT_SECONDS}s for catalog, Spark worker, Dagster UI, code location"
+    echo "DRY RUN: nothing changed."
+    exit 0
+  fi
+  if compose up -d --build > "$LOGDIR/up.log" 2>&1 && { step "Waiting for the stack to be healthy"; wait_healthy; }; then
+    step "Post-deploy health report"
+    compose exec -T dagster-user-code python -m gdelt_pipeline.health_cli 2>&1 | tee "$LOGDIR/health.log" | cut -c1-200
+    printf '\nDEPLOY OK: %s (was %s). Logs in %s\n' "$TARGET" "$PREVIOUS" "$LOGDIR"
+    exit 0
+  fi
+
+  step "FAILED: rolling back to $PREVIOUS"
+  tail -n 15 "$LOGDIR/up.log" | cut -c1-200
+  compose ps -a > "$LOGDIR/ps_failed.log" 2>&1
+  compose logs --no-color --tail=100 > "$LOGDIR/logs_failed.log" 2>&1
+  if [[ "$TARGET" == "$PREVIOUS" ]]; then
+    echo "The failing version is the one that was already deployed; there is nothing older to roll back to."
+    echo "See $LOGDIR/logs_failed.log"
+    exit 1
+  fi
+  git reset --hard --quiet "$PREVIOUS"
+  if compose up -d --build > "$LOGDIR/rollback.log" 2>&1 && wait_healthy; then
+    echo "ROLLED BACK to $PREVIOUS and it is healthy. The failed version was $TARGET."
+  else
+    echo "ROLLBACK ALSO FAILED. Stack state is unknown: see $LOGDIR and run 'docker compose ps -a'."
+  fi
+  echo "Failure details: $LOGDIR/logs_failed.log"
   exit 1
-fi
-git reset --hard --quiet "$PREVIOUS"
-if compose up -d --build > "$LOGDIR/rollback.log" 2>&1 && wait_healthy; then
-  echo "ROLLED BACK to $PREVIOUS and it is healthy. The failed version was $TARGET."
-else
-  echo "ROLLBACK ALSO FAILED. Stack state is unknown: see $LOGDIR and run 'docker compose ps -a'."
-fi
-echo "Failure details: $LOGDIR/logs_failed.log"
-exit 1
+}
 
+main "$@"
+exit $?
 
----
-scripts/deploy.sh:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 scripts/download_gdelt.py
@@ -2072,6 +2144,49 @@ fi
 printf '\nIDEMPOTENCY CHECK PASSED. Logs in %s\n' "$LOGDIR  "
 
 ---
+scripts/last_failure.py
+---
+"""Print why the most recent failed runs of a job failed. Read-only.
+Run inside the Dagster container:
+  docker compose exec -T dagster-user-code python - < scripts/last_failure.py
+Optional: JOB=gdelt_verify_daily  COUNT=3  (set with  -e JOB=... on docker compose exec)
+"""
+import os
+from datetime import datetime, timezone
+
+from dagster import DagsterEventType, DagsterInstance, DagsterRunStatus, RunsFilter
+
+JOB = os.environ.get("JOB", "gdelt_main_cycle")
+COUNT = int(os.environ.get("COUNT", "2"))
+LIMIT = 1800
+
+instance = DagsterInstance.get()
+records = instance.get_run_records(
+    RunsFilter(job_name=JOB, statuses=[DagsterRunStatus.FAILURE]), limit=COUNT)
+if not records:
+    print(f"no failed runs of {JOB}")
+for rec in records:
+    run = rec.dagster_run
+    ended = datetime.fromtimestamp(rec.end_time, tz=timezone.utc) if rec.end_time else None
+    print("=" * 78)
+    print(f"{JOB}  run {run.run_id[:8]}  ended {ended:%Y-%m-%d %H:%M} UTC" if ended else f"{JOB}  run {run.run_id[:8]}")
+    failures = instance.get_records_for_run(run.run_id, of_type=DagsterEventType.STEP_FAILURE).records
+    if not failures:
+        run_fail = instance.get_records_for_run(run.run_id, of_type=DagsterEventType.RUN_FAILURE).records
+        for r in run_fail:
+            print("run failure:", (r.event_log_entry.message or "")[:LIMIT])
+    for r in failures:
+        event = r.event_log_entry.dagster_event
+        error = event.event_specific_data.error
+        print(f"failed step: {event.step_key}")
+        print(f"error: {error.message.strip()[:LIMIT]}")
+        cause, depth = error.cause, 0
+        while cause is not None and depth < 6:           # the real error is at the end of the chain
+            print(f"caused by: {cause.message.strip()[:LIMIT]}")
+            cause, depth = cause.cause, depth + 1
+
+
+---
 scripts/make_ci_sample.py
 ---
 #!/usr/bin/env python3
@@ -2354,6 +2469,41 @@ fi
 sed -n '/=== TABLE HEALTH ===/,/=== SILVER EVENT DATES ===/p' "$LOGDIR/table_health.log" | grep -E "^(silver|gold)\." || true
 
 printf '\nREBUILD COMPLETE. Logs in %s\n' "$LOGDIR"
+
+---
+scripts/sensor_status.py
+---
+"""Read-only: print a sensor's status, its cursor and its last ticks.
+  docker compose exec -T dagster-user-code python - < scripts/sensor_status.py
+Optional:  -e SENSOR=gkg_availability_sensor   -e TICKS=8
+"""
+import os
+from datetime import datetime, timezone
+
+from dagster import DagsterInstance
+
+NAME = os.environ.get("SENSOR", "gkg_availability_sensor")
+TICKS = int(os.environ.get("TICKS", "8"))
+
+instance = DagsterInstance.get()
+states = [s for s in instance.all_instigator_state() if s.origin.instigator_name == NAME]
+if not states:
+    print(f"no sensor named {NAME}")
+for state in states:
+    data = state.instigator_data
+    print(f"{NAME}: status={state.status.value}")
+    print(f"cursor: {getattr(data, 'cursor', None)}")
+    last = getattr(data, "last_tick_timestamp", None)
+    if last:
+        print(f"last tick: {datetime.fromtimestamp(last, tz=timezone.utc):%Y-%m-%d %H:%M:%S} UTC")
+    ticks = instance.get_ticks(state.instigator_origin_id, state.selector_id, limit=TICKS)
+    for tick in ticks:
+        when = datetime.fromtimestamp(tick.timestamp, tz=timezone.utc)
+        detail = tick.tick_data
+        error = detail.error.message.strip().splitlines()[0][:200] if detail.error else ""
+        print(f"  {when:%m-%d %H:%M:%S} {tick.status.value:8} runs={len(detail.run_ids)} "
+              f"{(detail.skip_reason or '')[:160]} {error}")
+
 
 ---
 scripts/simulate_alerts.py
@@ -2965,13 +3115,6 @@ if __name__ == "__main__":
 
 
 ---
-spark/jobs/bronze_ingest.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 spark/jobs/check_left_join.py
 ---
 # spark/jobs/check_left_join.py
@@ -3568,6 +3711,16 @@ def build_state_conflict(spark):
     return row_count
 
 
+# The MERGE below only adds and updates rows. An event that has left Silver (the retention job
+# trims Bronze, Silver follows, and the event's mentions go with it) would stay in this table
+# for ever, so after the MERGE the table is cut back to the events Silver still has mentions for.
+PRUNE_MENTION_COUNTS_SQL = """
+    DELETE FROM local.gold.india_event_mention_counts t
+    WHERE NOT EXISTS (
+        SELECT 1 FROM local.silver.mentions_enriched s WHERE s.GLOBALEVENTID = t.GLOBALEVENTID)
+"""
+
+
 def merge_mention_counts(spark):
     """Upsert against the FULL current total for each event -- not an additive
     delta. Silver is a full recompute, not incremental, so this MERGE must replace
@@ -3591,6 +3744,7 @@ def merge_mention_counts(spark):
             s.GLOBALEVENTID, s.total_mentions, s.total_sources, s.running_avg_tone, current_timestamp()
         )
     """)
+    spark.sql(PRUNE_MENTION_COUNTS_SQL)
 
     return agg.count()
 
@@ -3612,6 +3766,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 ---
 spark/jobs/gold_ddl.py
@@ -3971,10 +4126,14 @@ def build_events_india(bronze_events):
     )
 
 
+# Both tables are full recomputes from Bronze, so they are replaced in one commit with
+# overwrite(F.lit(True)), like the Gold daily tables. overwritePartitions() only replaces the
+# months that appear in the new data, so a month whose Bronze rows were deleted (the daily
+# retention job keeps only the last few days) would keep its old Silver rows forever.
 def transform_events_india(spark):
     silver_events = build_events_india(spark.table("local.bronze.events"))
     row_count = silver_events.count()
-    silver_events.writeTo("local.silver.events_india").overwritePartitions()
+    silver_events.writeTo("local.silver.events_india").overwrite(F.lit(True))
     return row_count
 
 
@@ -4046,7 +4205,7 @@ def transform_mentions_enriched(spark):
         spark.table("local.silver.events_india"),
     )
     row_count = silver_mentions.count()
-    silver_mentions.writeTo("local.silver.mentions_enriched").overwritePartitions()
+    silver_mentions.writeTo("local.silver.mentions_enriched").overwrite(F.lit(True))
     return row_count
 
 
@@ -4065,6 +4224,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 ---
 spark/jobs/summarize_bronze.py
@@ -4704,13 +4864,6 @@ if __name__ == "__main__":
 
 
 ---
-spark/jobs/verify_all.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 spark/jobs/verify_bronze.py
 ---
 from pyspark.sql import SparkSession
@@ -4855,8 +5008,13 @@ ENV DAGSTER_HOME=/opt/dagster/dagster_home
 ENV PYTHONPATH=/opt/dagster/app/jobs
 
 COPY dagster/requirements.txt .
-RUN pip install --no-cache-dir --default-timeout=120 --retries 10 -r requirements.txt
-RUN cd /usr/local/lib/python3.11/site-packages/pyspark/jars && curl -fLO https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.6.1/iceberg-spark-runtime-3.5_2.12-1.6.1.jar && curl -fLO https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-aws-bundle/1.6.1/iceberg-aws-bundle-1.6.1.jar && curl -fLO https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar && curl -fLO https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar
+# Cache mount: wheels downloaded before a read timeout survive into the next attempt.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    for i in 1 2 3 4 5; do \
+      pip install --default-timeout=120 --retries 10 -r requirements.txt && exit 0; \
+      echo "pip install failed (attempt $i), retrying"; sleep 5; \
+    done; exit 1
+RUN cd /usr/local/lib/python3.11/site-packages/pyspark/jars && curl -fLO --retry 5 --retry-all-errors https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.6.1/iceberg-spark-runtime-3.5_2.12-1.6.1.jar && curl -fLO --retry 5 --retry-all-errors https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-aws-bundle/1.6.1/iceberg-aws-bundle-1.6.1.jar && curl -fLO --retry 5 --retry-all-errors https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar && curl -fLO --retry 5 --retry-all-errors https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar
 
 WORKDIR /opt/dagster/app
 COPY spark/jobs ./jobs
@@ -4960,7 +5118,8 @@ run_launcher:
       - VERIFY_LOOKBACK_DAYS=3
       - VERIFY_MAX_MISSING_SLOTS=0
       - VERIFY_MAX_MALFORMED_GKG=10
-      - MAINT_SNAPSHOT_RETAIN_DAYS=3
+      - MAINT_RETENTION_DAYS=3
+      - MAINT_SNAPSHOT_RETAIN_DAYS=1
       - MAINT_RETAIN_LAST=10
       - MAINT_COMPACT=true
       - MAINT_REMOVE_ORPHANS=false
@@ -4979,14 +5138,6 @@ run_launcher:
         # named volume -- fine for ephemeral containers too
         - "spark_jars:/opt/iceberg-jars:ro"
 
-
-
----
-dagster/dagster.yaml:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 dagster/requirements.txt
@@ -5166,17 +5317,11 @@ def gdelt_health_sensor(context: SensorEvaluationContext):
 
 
 ---
-dagster/gdelt_pipeline/alert_sensor.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
-
----
 dagster/gdelt_pipeline/assets.py
 ---
 from dagster import asset, AssetExecutionContext, Config, RetryPolicy, Backoff, Jitter, AutomationCondition
 from .resources import IcebergSparkResource
+from .gdelt_catchup import catch_up, catchup_settings
 from .gdelt_fetch import get_latest_timestamps, s3_client, fetch_and_upload
 from .ingestion_logic import (
     ingest_events_batch, ingest_mentions_batch, ingest_gkg_batch,
@@ -5184,34 +5329,40 @@ from .ingestion_logic import (
     build_bilateral_sentiment, build_state_conflict, merge_mention_counts,
 )
 
-# Events/Mentions: 99.9% arrive within 8 min of slot per the arrival analysis -- a short,
-# fast retry is correct here. No reason to wait on GKG's much longer tail.
+# Events/Mentions: 99.9% arrive within 8 min of slot per the arrival analysis. A slot that is
+# not there yet is no longer retried inside the run: it is picked up by the next cycle
+# (gdelt_catchup), so this policy only covers real errors (network, Spark).
 FAST_RETRY = RetryPolicy(max_retries=3, delay=20, backoff=Backoff.EXPONENTIAL, jitter=Jitter.PLUS_MINUS)
 RETRY = RetryPolicy(max_retries=3, delay=30, backoff=Backoff.EXPONENTIAL, jitter=Jitter.PLUS_MINUS)
 
 
+def _ingest_stream(context, spark, stream, table, ts_column, ingest):
+    """Fetch and ingest every slot of `stream` that Bronze is missing (see gdelt_catchup)."""
+    latest = get_latest_timestamps()[stream]
+    hours, max_slots = catchup_settings()
+    session = spark.get_spark()
+    try:
+        result = catch_up(session, s3_client(), stream, latest, table=table, ts_column=ts_column,
+                          ingest=ingest, hours=hours, max_slots=max_slots)
+    finally:
+        session.stop()
+    context.add_output_metadata({
+        "latest_in_manifest": latest, "ingested_slots": ", ".join(sorted(result.ingested)) or "none",
+        "not_published_yet": ", ".join(sorted(result.skipped)) or "none",
+        "deferred_to_next_cycle": result.deferred,
+        "new_rows": result.new_rows, "batch_rows": result.batch_rows})
+    if result.skipped:
+        context.log.warning(f"{stream}: GDELT has not published {sorted(result.skipped)} yet; tried again next cycle")
+
+
 @asset(retry_policy=FAST_RETRY)
 def bronze_events(context: AssetExecutionContext, spark: IcebergSparkResource):
-    ts = get_latest_timestamps()["events"]
-    ok = fetch_and_upload(ts, "events", s3_client(), max_retries=3, backoff_base=20)
-    if not ok:
-        raise Exception(f"events file missing for {ts}")
-    session = spark.get_spark()
-    new_rows, total_rows = ingest_events_batch(session, f"s3a://gdelt-landing/events/{ts}.csv")
-    context.add_output_metadata({"timestamp": ts, "new_rows": new_rows, "batch_rows": total_rows})
-    session.stop()
+    _ingest_stream(context, spark, "events", "local.bronze.events", "date_added_ts", ingest_events_batch)
 
 
 @asset(retry_policy=FAST_RETRY)
 def bronze_mentions(context: AssetExecutionContext, spark: IcebergSparkResource):
-    ts = get_latest_timestamps()["mentions"]
-    ok = fetch_and_upload(ts, "mentions", s3_client(), max_retries=3, backoff_base=20)
-    if not ok:
-        raise Exception(f"mentions file missing for {ts}")
-    session = spark.get_spark()
-    new_rows, total_rows = ingest_mentions_batch(session, f"s3a://gdelt-landing/mentions/{ts}.csv")
-    context.add_output_metadata({"timestamp": ts, "new_rows": new_rows, "batch_rows": total_rows})
-    session.stop()
+    _ingest_stream(context, spark, "mentions", "local.bronze.mentions", "mention_ts", ingest_mentions_batch)
 
 
 class GkgIngestConfig(Config):
@@ -5279,6 +5430,7 @@ def gold_mention_counts(context: AssetExecutionContext, spark: IcebergSparkResou
     context.add_output_metadata({"distinct_events_merged": merge_mention_counts(session)})
     session.stop()
 
+
 ---
 dagster/gdelt_pipeline/definitions.py
 ---
@@ -5324,11 +5476,131 @@ defs = Definitions(
 
 
 ---
-dagster/gdelt_pipeline/definitions.py:Zone.Identifier
+dagster/gdelt_pipeline/gdelt_catchup.py
 ---
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
+"""Self-healing intake for the events and mentions streams.
+
+The 15-minute cycle used to fetch only the slot named by GDELT's lastupdate.txt. That
+manifest can run ahead of the files (it named 11:00 at 10:54 UTC and every file returned
+404), so the cycle failed after its retries and the slot was never fetched: the next cycle
+only looked at the next slot.
+
+Now each cycle looks at the last GDELT_CATCHUP_HOURS (default 24) and works on every 15-minute
+slot that Bronze does not have yet:
+  * the file is already in the landing bucket   -> ingest it (a download that was followed by
+                                                   a failed ingest is picked up here)
+  * not in the landing bucket                   -> try to download it once
+  * GDELT answers 404                           -> leave it, it is tried again next cycle
+At most GDELT_CATCHUP_MAX_SLOTS (default 8) slots are handled per cycle, newest first, so a
+slot GDELT never published cannot hold back the fresh ones. Bigger gaps are for
+scripts/backfill.py (the missing-slot alert reports them).
+
+Bronze, not the landing bucket, decides what is missing: re-ingesting a slot is safe (the batch
+ingest drops rows it already has), and a slot that has no rows in Bronze must be ingested.
+"""
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Iterable, List, Optional, Set
+
+from .gdelt_fetch import LANDING_BUCKET, fetch_and_upload
+
+SLOT = timedelta(minutes=15)
+SLOT_FORMAT = "%Y%m%d%H%M%S"
+DEFAULT_HOURS = 24
+DEFAULT_MAX_SLOTS = 8
+MAX_HOURS = 48          # stay well inside the data retention window
+
+
+def _env_number(name: str, default: int, minimum: int, maximum: Optional[int] = None) -> int:
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        value = default
+    value = max(value, minimum)
+    return min(value, maximum) if maximum else value
+
+
+def catchup_settings() -> tuple:
+    """(hours to look back, slots to handle per cycle)."""
+    return (_env_number("GDELT_CATCHUP_HOURS", DEFAULT_HOURS, 1, MAX_HOURS),
+            _env_number("GDELT_CATCHUP_MAX_SLOTS", DEFAULT_MAX_SLOTS, 1))
+
+
+def slot_time(ts: str) -> datetime:
+    return datetime.strptime(ts, SLOT_FORMAT).replace(tzinfo=timezone.utc)
+
+
+def slot_grid(latest: str, hours: float) -> List[str]:
+    """Every 15-minute slot from `hours` before `latest` up to and including `latest`, oldest first."""
+    end = slot_time(latest)
+    count = int(hours * 4)
+    return [(end - SLOT * i).strftime(SLOT_FORMAT) for i in range(count, -1, -1)]
+
+
+def pending_slots(latest: str, ingested: Iterable[str], hours: float) -> List[str]:
+    """The grid slots Bronze does not have, newest first."""
+    have = set(ingested)
+    return [ts for ts in reversed(slot_grid(latest, hours)) if ts not in have]
+
+
+_KEY = re.compile(r"^(?:events|mentions|gkg)/(\d{14})\.csv$")
+
+
+def landed_slots(client, stream: str, first_slot: str, bucket: str = LANDING_BUCKET) -> Set[str]:
+    """The slots of `stream` that are in the landing bucket, from `first_slot` on."""
+    found = set()
+    just_before = (slot_time(first_slot) - timedelta(seconds=1)).strftime(SLOT_FORMAT)   # StartAfter is exclusive
+    paginator = client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=f"{stream}/", StartAfter=f"{stream}/{just_before}.csv"):
+        for obj in page.get("Contents", []):
+            match = _KEY.match(obj["Key"])
+            if match:
+                found.add(match.group(1))
+    return found
+
+
+def ingested_slots(spark, table: str, ts_column: str, first_slot: str) -> Set[str]:
+    """The slots Bronze already holds rows for, from `first_slot` on (digits only, so it is safe in SQL)."""
+    if not re.fullmatch(r"\d{14}", first_slot):
+        raise ValueError(f"not a slot timestamp: {first_slot!r}")
+    rows = spark.sql(
+        f"SELECT DISTINCT date_format({ts_column}, 'yyyyMMddHHmmss') AS slot FROM {table} "
+        f"WHERE {ts_column} >= to_timestamp('{first_slot}', 'yyyyMMddHHmmss')").collect()
+    return {r["slot"] for r in rows}
+
+
+@dataclass
+class CatchUpResult:
+    ingested: List[str] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)       # GDELT answered 404, tried again next cycle
+    deferred: int = 0                                      # still pending, beyond this cycle's limit
+    new_rows: int = 0
+    batch_rows: int = 0
+
+
+def catch_up(spark, client, stream: str, latest: str, *, table: str, ts_column: str,
+             ingest: Callable[[object, str], tuple], hours: float = DEFAULT_HOURS,
+             max_slots: int = DEFAULT_MAX_SLOTS,
+             fetch: Callable[..., bool] = fetch_and_upload) -> CatchUpResult:
+    grid = slot_grid(latest, hours)
+    pending = pending_slots(latest, ingested_slots(spark, table, ts_column, grid[0]), hours)
+    result = CatchUpResult(deferred=max(len(pending) - max_slots, 0))
+    todo = pending[:max_slots]
+    if not todo:
+        return result
+    present = landed_slots(client, stream, grid[0])
+    for ts in todo:
+        if ts not in present and not fetch(ts, stream, client, max_retries=1):
+            result.skipped.append(ts)
+            continue
+        new_rows, batch_rows = ingest(spark, f"s3a://{LANDING_BUCKET}/{stream}/{ts}.csv")
+        result.ingested.append(ts)
+        result.new_rows += new_rows
+        result.batch_rows += batch_rows
+    return result
+
 
 ---
 dagster/gdelt_pipeline/gdelt_fetch.py
@@ -5347,6 +5619,7 @@ import boto3
 MANIFEST_URL = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
 
 BASE_URL = "http://data.gdeltproject.org/gdeltv2"
+LANDING_BUCKET = "gdelt-landing"
 
 STREAM_SUFFIX = {
     "events": "export.CSV.zip",
@@ -5397,7 +5670,7 @@ def fetch_and_upload(
         with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
             data = z.read(z.namelist()[0])
         client.put_object(
-            Bucket="gdelt-landing", Key=f"{stream}/{timestamp}.csv", Body=data
+            Bucket=LANDING_BUCKET, Key=f"{stream}/{timestamp}.csv", Body=data
         )
         return True
     return False
@@ -5503,13 +5776,6 @@ def main(env: Optional[dict] = None) -> int:
 if __name__ == "__main__":
     sys.exit(main())
 
-
----
-dagster/gdelt_pipeline/health_cli.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 dagster/gdelt_pipeline/health_extras.py
@@ -5755,13 +6021,6 @@ def run_extra_checks(now: datetime, catalog_uri: str, spark_ui: str, *,
 
 
 ---
-dagster/gdelt_pipeline/health_extras.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
-
----
 dagster/gdelt_pipeline/ingestion_logic.py
 ---
 from bronze_ingest import ingest_events_batch, ingest_mentions_batch, ingest_gkg_batch
@@ -5774,20 +6033,32 @@ dagster/gdelt_pipeline/maintenance.py
 """Daily Iceberg housekeeping (job gdelt_maintenance_daily).
 
 Why it matters for this pipeline:
-  * Silver and Gold are fully recomputed every 15 minutes (overwritePartitions / overwrite).
+  * Silver and Gold are fully recomputed every 15 minutes (overwrite).
     Each recompute writes a complete new set of data files and leaves the old set behind as an
     old snapshot. Until those snapshots are expired the files stay in MinIO, so storage grows
     by roughly a full copy of Silver + Gold per cycle (96 times a day).
   * Bronze appends one small file per 15-minute slot, so every day partition ends up with about
     96 files of ~100 KB per stream.
 
-What it does, per table, every day:
+What it does, every day:
+  0. retain      keep only the last MAINT_RETENTION_DAYS (default 3) of data; 0 switches it off.
+                 The window is whole UTC days: today plus the previous N days, so between N and
+                 N+1 days are kept. The cut-off is at least VERIFY_LOOKBACK_DAYS, so the daily
+                 verification never sees a "missing" day that was removed on purpose.
+                   * Bronze tables   DELETE rows older than the cut-off.
+                   * landing bucket  remove events/mentions/gkg CSVs older than the cut-off.
+                   * Silver/Gold     nothing to do here: Silver and the two daily Gold tables are
+                                     rewritten in full from Bronze every cycle, and the Gold job
+                                     removes mention counts of events Silver no longer has, so
+                                     they all follow Bronze within one cycle.
+  Then, per table:
   1. compact     Bronze only: merge the small files of CLOSED days (before today, UTC) into
                  target-size files. Today's partition is left alone, so it cannot collide
                  with the live appends.
-  2. expire      all tables: drop snapshots older than MAINT_SNAPSHOT_RETAIN_DAYS (default 3),
+  2. expire      all tables: drop snapshots older than MAINT_SNAPSHOT_RETAIN_DAYS (default 1),
                  always keeping the last MAINT_RETAIN_LAST (default 10); this is what deletes
-                 the data files nothing refers to any more.
+                 the data files nothing refers to any more. A DELETE only hides rows; the disk
+                 space comes back when the snapshots from before the delete expire.
   3. orphans     optional (MAINT_REMOVE_ORPHANS=true): delete files in the table location that no
                  snapshot refers to (left by crashed writes). Off by default, see the runbook.
 
@@ -5802,6 +6073,7 @@ The logic that does not need Iceberg (building the statements, running them with
 isolation, judging the health) is in plain functions with an injectable Spark.
 """
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Mapping, Optional, Sequence
@@ -5833,6 +6105,9 @@ COMPACT_COLUMN = {
     "bronze.mentions": "mention_ts",
     "bronze.gkg": "gkg_ts",
 }
+# Raw files the ingest job drops into the landing bucket: <stream>/<YYYYMMDDHHMMSS>.csv
+LANDING_BUCKET = "gdelt-landing"
+LANDING_KEY = re.compile(r"^(events|mentions|gkg)/(\d{14})\.csv$")
 # A table whose oldest snapshot is more than this many days past the retention is "not expiring".
 EXPIRY_GRACE_DAYS = 2
 
@@ -5846,19 +6121,25 @@ def _int(value: Optional[str], default: int, minimum: int) -> int:
 
 @dataclass(frozen=True)
 class Settings:
-    retain_days: int = 3
+    retain_days: int = 1
     retain_last: int = 10
     compact: bool = True
     remove_orphans: bool = False
     orphan_days: int = 3
     min_input_files: int = 5
     target_file_bytes: int = 134217728          # 128 MB, same as the Bronze tables' write target
+    retention_days: int = 3                      # data window; 0 = keep everything
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Settings":
         env = os.environ if env is None else env
+        retention = _int(env.get("MAINT_RETENTION_DAYS"), 3, 0)
+        if retention:
+            # never cut deeper than the daily verification looks back
+            retention = max(retention, _int(env.get("VERIFY_LOOKBACK_DAYS"), 3, 1))
         return cls(
-            retain_days=_int(env.get("MAINT_SNAPSHOT_RETAIN_DAYS"), 3, 1),
+            retention_days=retention,
+            retain_days=_int(env.get("MAINT_SNAPSHOT_RETAIN_DAYS"), 1, 1),
             retain_last=_int(env.get("MAINT_RETAIN_LAST"), 10, 1),
             compact=(env.get("MAINT_COMPACT", "true").strip().lower() != "false"),
             remove_orphans=(env.get("MAINT_REMOVE_ORPHANS", "false").strip().lower() == "true"),
@@ -5869,7 +6150,7 @@ class Settings:
 @dataclass(frozen=True)
 class Step:
     table: str
-    action: str          # "compact" | "expire" | "orphans"
+    action: str          # "retain" | "compact" | "expire" | "orphans"
     sql: str
 
 
@@ -5889,11 +6170,24 @@ def utc_literal(moment: datetime) -> str:
     return f"TIMESTAMP '{moment.astimezone(UTC):%Y-%m-%d %H:%M:%S}+00:00'"
 
 
+def retention_cutoff(now: datetime, settings: Settings) -> Optional[datetime]:
+    """Start (00:00 UTC) of the oldest day that is kept, or None when retention is off."""
+    if settings.retention_days <= 0:
+        return None
+    start_of_today = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_of_today - timedelta(days=settings.retention_days)
+
+
 def build_plan(now: datetime, settings: Settings) -> List[Step]:
     start_of_today = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = retention_cutoff(now, settings)
     steps: List[Step] = []
     for table in TABLES:
         column = COMPACT_COLUMN.get(table)
+        if cutoff and column:
+            # Old, closed days only, so it never touches the partition the live appends write to.
+            steps.append(Step(table, "retain",
+                              f"DELETE FROM {CATALOG}.{table} WHERE {column} < {utc_literal(cutoff)}"))
         if settings.compact and column:
             steps.append(Step(table, "compact", (
                 f"CALL {CATALOG}.system.rewrite_data_files(table => '{table}', "
@@ -5937,6 +6231,41 @@ def run_plan(spark, steps: Sequence[Step],
         if on_result:
             on_result(result)
     return results
+
+
+# --------------------------------------------------------------------------- landing bucket
+def landing_keys_before(keys: Sequence[str], cutoff: datetime) -> List[str]:
+    """The keys that are raw GDELT files from before the cut-off. Anything that does not look
+    exactly like <stream>/<14 digits>.csv is left alone."""
+    limit = f"{cutoff.astimezone(UTC):%Y%m%d%H%M%S}"
+    old = []
+    for key in keys:
+        match = LANDING_KEY.match(key)
+        if match and match.group(2) < limit:
+            old.append(key)
+    return old
+
+
+def prune_landing(client, cutoff: datetime, bucket: str = LANDING_BUCKET) -> StepResult:
+    """Delete landing CSVs older than the cut-off (boto3-style client, injectable)."""
+    try:
+        keys: List[str] = []
+        paginator = client.get_paginator("list_objects_v2")
+        for stream in ("events", "mentions", "gkg"):
+            for page in paginator.paginate(Bucket=bucket, Prefix=f"{stream}/"):
+                keys += [obj["Key"] for obj in page.get("Contents", [])]
+        old = landing_keys_before(keys, cutoff)
+        for i in range(0, len(old), 1000):
+            resp = client.delete_objects(
+                Bucket=bucket, Delete={"Objects": [{"Key": k} for k in old[i:i + 1000]], "Quiet": True})
+            if resp.get("Errors"):
+                raise RuntimeError(f"{len(resp['Errors'])} object(s) could not be deleted, "
+                                   f"first: {resp['Errors'][0].get('Key')}: {resp['Errors'][0].get('Message')}")
+        return StepResult(f"s3://{bucket}", "retain", True,
+                          f"deleted {len(old)} of {len(keys)} files older than {cutoff:%Y-%m-%d %H:%M} UTC")
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        first_line = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
+        return StepResult(f"s3://{bucket}", "retain", False, f"{type(exc).__name__}: {first_line}")
 
 
 # --------------------------------------------------------------------------- health
@@ -6027,15 +6356,26 @@ def failure_message(report: Report) -> Optional[str]:
     return f"Lakehouse maintenance found {len(lines)} problem(s):\n" + "\n".join(f"  {x}" for x in lines)
 
 
-@op(description="Compact closed Bronze days, expire old snapshots, check the result.")
+def _log_result(context: OpExecutionContext, result: StepResult) -> None:
+    (context.log.info if result.ok else context.log.error)(format_result(result))
+
+
+@op(description="Keep the last N days, compact closed Bronze days, expire old snapshots, check the result.")
 def maintain_lakehouse(context: OpExecutionContext, spark: IcebergSparkResource) -> None:
     settings = Settings.from_env()
+    now = datetime.now(UTC)
     session = spark.get_spark()
     try:
-        report = maintain(session, datetime.now(UTC), settings,
-                          on_result=lambda r: (context.log.info if r.ok else context.log.error)(format_result(r)))
+        report = maintain(session, now, settings, on_result=lambda r: _log_result(context, r))
     finally:
         session.stop()
+
+    cutoff = retention_cutoff(now, settings)
+    if cutoff:
+        from .gdelt_fetch import s3_client      # lazy: boto3 and the MinIO credentials are only needed here
+        landing = prune_landing(s3_client(), cutoff)
+        _log_result(context, landing)
+        report.results.append(landing)
 
     context.log.info("Table health after maintenance:")
     for table, h in report.after.items():
@@ -6065,13 +6405,6 @@ if __name__ == "__main__":
     for step in build_plan(datetime.now(UTC), Settings.from_env()):
         print(f"[{step.table} / {step.action}]\n  {step.sql}\n")
 
-
----
-dagster/gdelt_pipeline/maintenance.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 dagster/gdelt_pipeline/metrics_exporter.py
@@ -6275,13 +6608,6 @@ def main() -> int:
 if __name__ == "__main__":
     sys.exit(main())
 
-
----
-dagster/gdelt_pipeline/metrics_exporter.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 dagster/gdelt_pipeline/monitoring.py
@@ -6783,13 +7109,6 @@ def build_digest(now: datetime, report: HealthReport, settings: Settings) -> Ale
 
 
 ---
-dagster/gdelt_pipeline/monitoring.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 dagster/gdelt_pipeline/resources.py
 ---
 import os
@@ -7108,13 +7427,6 @@ def gkg_availability_sensor(context: SensorEvaluationContext):
 
 
 ---
-dagster/gdelt_pipeline/sensors.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 dagster/gdelt_pipeline/verification.py
 ---
 """The verify_all acceptance checks as a daily Dagster job (gdelt_verify_daily).
@@ -7292,13 +7604,6 @@ def verify_job():
 verify_schedule = ScheduleDefinition(
     job=verify_job, cron_schedule="11 2 * * *", default_status=DefaultScheduleStatus.RUNNING)
 
-
----
-dagster/gdelt_pipeline/verification.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 notebooks/Dockerfile
@@ -7526,13 +7831,6 @@ yourself as required reviewer so nothing deploys without your approval.
 
 
 ---
-notebooks/MONITORING.md:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
-
----
 notebooks/Makefile
 ---
 .PHONY: up down logs reset restart-code recreate-code install-dev test lint smoke verify alert-test health maintenance-plan
@@ -7586,13 +7884,6 @@ health:
 maintenance-plan:
 	docker compose exec -T dagster-user-code python -m gdelt_pipeline.maintenance
 
-
----
-notebooks/Makefile:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (1).zip 
 
 ---
 notebooks/TESTING.md
@@ -7808,13 +8099,6 @@ itself works.
 | Stale limits, cooldowns | `dagster/gdelt_pipeline/monitoring.py` | `docker compose up -d --build` |
 
 
-
----
-notebooks/TESTING.md:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 notebooks/gdelt_analysis.ipynb
@@ -9122,13 +9406,6 @@ dagster==1.8.12
 
 
 ---
-notebooks/requirements-dev.txt:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (1).zip 
-
----
 tests/conftest.py
 ---
 import os
@@ -9164,13 +9441,6 @@ def spark():
     yield session
     session.stop()
 
-
----
-tests/conftest.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 tests/helpers.py
@@ -9459,13 +9729,6 @@ def test_a_high_extra_alert_turns_the_heartbeat_to_fail():
 
 
 ---
-tests/test_alert_sensor.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
-
----
 tests/test_backfill.py
 ---
 """Tests for the pure logic in scripts/backfill.py. No network, MinIO or Spark needed."""
@@ -9741,13 +10004,6 @@ def test_upload_error_is_retried_and_then_reported(env):
 
 
 ---
-tests/test_backfill_download.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 tests/test_bronze_ingest.py
 ---
 """Tests for the Bronze idempotency core (spark/jobs/bronze_ingest.py).
@@ -9840,13 +10096,6 @@ def test_mentions_key_includes_every_column_that_has_caused_collisions():
 
 
 ---
-tests/test_bronze_ingest.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 tests/test_dagster_defs.py
 ---
 """Guards that the Dagster code location still loads and is wired the way we expect."""
@@ -9915,13 +10164,6 @@ def test_the_runs_automation_launches_for_one_asset_still_build():
 
 
 ---
-tests/test_dagster_defs.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 tests/test_dagster_yaml.py
 ---
 """Guards on dagster/dagster.yaml, the instance config baked into the image."""
@@ -9939,7 +10181,7 @@ def test_tunables_are_passed_as_name_value_pairs_never_bare_names():
     """A bare NAME that is not set in the launching container makes dagster-docker raise
     ('Tried to load environment variable ... but it was not set'), which stops every run."""
     tunables = [v for v in ENV_VARS if v.split("=")[0].startswith(("VERIFY_", "MAINT_"))]
-    assert len(tunables) == 8
+    assert len(tunables) == 9
     assert all("=" in v for v in tunables), tunables
 
 
@@ -9953,12 +10195,262 @@ def test_orphan_cleanup_ships_switched_off():
     assert "MAINT_REMOVE_ORPHANS=false" in ENV_VARS
 
 
+def test_the_three_day_window_ships_enabled_with_short_snapshot_retention():
+    assert "MAINT_RETENTION_DAYS=3" in ENV_VARS
+    assert "MAINT_SNAPSHOT_RETAIN_DAYS=1" in ENV_VARS
+
+
 ---
-tests/test_dagster_yaml.py:Zone.Identifier
+tests/test_gdelt_catchup.py
 ---
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
+"""Tests for dagster/gdelt_pipeline/gdelt_catchup.py: every cycle ingests the slots Bronze is missing."""
+from datetime import datetime
+
+import pytest
+
+from gdelt_pipeline import assets, gdelt_catchup as cu
+
+LATEST = "20261221110000"
+
+
+def slots_back(n, latest=LATEST):
+    grid = cu.slot_grid(latest, 24)
+    return grid[-1 - n]
+
+
+# --------------------------------------------------------------------------- the 15-minute grid
+def test_grid_is_every_fifteen_minutes_oldest_first_and_includes_the_latest():
+    grid = cu.slot_grid("20261221110000", 1)
+    assert grid == ["20261221100000", "20261221101500", "20261221103000", "20261221104500", "20261221110000"]
+
+
+def test_grid_crosses_midnight_and_month_ends():
+    grid = cu.slot_grid("20261201001500", 1)
+    assert grid[0] == "20261130231500" and grid[-1] == "20261201001500" and len(grid) == 5
+
+
+def test_a_day_back_is_97_slots():
+    assert len(cu.slot_grid(LATEST, 24)) == 97
+
+
+def test_pending_is_newest_first_and_skips_what_bronze_has():
+    have = {"20261221103000", "20261221100000"}
+    assert cu.pending_slots(LATEST, have, 1) == ["20261221110000", "20261221104500", "20261221101500"]
+
+
+def test_nothing_is_pending_when_bronze_has_the_whole_window():
+    assert cu.pending_slots(LATEST, set(cu.slot_grid(LATEST, 24)), 24) == []
+
+
+# --------------------------------------------------------------------------- settings
+@pytest.mark.parametrize("env,expected", [
+    ({}, (24, 8)),
+    ({"GDELT_CATCHUP_HOURS": "6", "GDELT_CATCHUP_MAX_SLOTS": "3"}, (6, 3)),
+    ({"GDELT_CATCHUP_HOURS": "500"}, (cu.MAX_HOURS, 8)),             # never reaches into pruned data
+    ({"GDELT_CATCHUP_HOURS": "0", "GDELT_CATCHUP_MAX_SLOTS": "-4"}, (1, 1)),
+    ({"GDELT_CATCHUP_HOURS": "abc", "GDELT_CATCHUP_MAX_SLOTS": ""}, (24, 8)),
+])
+def test_settings(monkeypatch, env, expected):
+    for name in ("GDELT_CATCHUP_HOURS", "GDELT_CATCHUP_MAX_SLOTS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert cu.catchup_settings() == expected
+
+
+# --------------------------------------------------------------------------- reading the lakehouse and the bucket
+def test_ingested_slots_reads_the_distinct_slots_in_the_window(spark):
+    rows = [(datetime(2026, 12, 21, 10, 45), 1), (datetime(2026, 12, 21, 10, 45), 2),
+            (datetime(2026, 12, 21, 10, 30), 3), (datetime(2026, 12, 20, 9, 0), 4)]
+    spark.createDataFrame(rows, "ts timestamp, id int").createOrReplaceTempView("bronze_probe")
+    assert cu.ingested_slots(spark, "bronze_probe", "ts", "20261221100000") == {"20261221104500", "20261221103000"}
+
+
+def test_ingested_slots_refuses_anything_that_is_not_a_slot():
+    with pytest.raises(ValueError):
+        cu.ingested_slots(None, "t", "ts", "1' OR 1=1 --")
+
+
+class FakeS3:
+    def __init__(self, keys):
+        self.keys = sorted(keys)
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        keys = self.keys
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix, StartAfter=""):
+                hits = [k for k in keys if k.startswith(Prefix) and k > StartAfter]
+                for i in range(0, max(len(hits), 1), 2):           # small pages, to exercise paging
+                    yield {"Contents": [{"Key": k} for k in hits[i:i + 2]]} if hits else {}
+        return Paginator()
+
+
+def test_landed_slots_lists_one_stream_from_the_first_slot_on():
+    s3 = FakeS3(["events/20261221095945.csv", "events/20261221100000.csv", "events/20261221101500.csv",
+                 "mentions/20261221103000.csv", "events/readme.txt", "gkg/20261221100000.csv"])
+    assert cu.landed_slots(s3, "events", "20261221100000") == {"20261221100000", "20261221101500"}
+
+
+# --------------------------------------------------------------------------- one catch-up pass
+class Spark:
+    """Stands in for the Spark session: ingested_slots() asks it for rows."""
+    def __init__(self, bronze):
+        self.bronze = bronze
+
+    def sql(self, statement):
+        assert "DISTINCT" in statement
+        outer = self
+
+        class Rows:
+            def collect(self):
+                return [{"slot": s} for s in outer.bronze]
+        return Rows()
+
+
+class Pass:
+    """Runs catch_up with fakes and records what it did."""
+    def __init__(self, bronze, landed=(), published=None, hours=1, max_slots=8, ingest_error_on=None):
+        self.fetched, self.ingested = [], []
+        published = set(cu.slot_grid(LATEST, hours)) if published is None else set(published)
+        self.landed = set(landed)
+
+        def fetch(ts, stream, client, max_retries):
+            assert max_retries == 1                                  # one try: no waiting inside the run
+            self.fetched.append(ts)
+            if ts in published:
+                self.landed.add(ts)
+                return True
+            return False
+
+        def ingest(spark, path):
+            if path.endswith(f"/{ingest_error_on}.csv"):
+                raise RuntimeError("spark exploded")
+            self.ingested.append(path)
+            return 10, 12
+
+        client = FakeS3([f"events/{t}.csv" for t in self.landed])
+        self.run = lambda: cu.catch_up(Spark(bronze), client, "events", LATEST, table="t", ts_column="ts",
+                                       ingest=ingest, hours=hours, max_slots=max_slots, fetch=fetch)
+
+
+def test_a_complete_bronze_does_nothing_and_does_not_even_list_the_bucket():
+    p = Pass(bronze=set(cu.slot_grid(LATEST, 1)))
+    result = p.run()
+    assert (result.ingested, result.skipped, result.deferred) == ([], [], 0) and p.fetched == [] and p.ingested == []
+
+
+def test_the_normal_cycle_downloads_and_ingests_only_the_new_slot():
+    p = Pass(bronze=set(cu.slot_grid(LATEST, 1)) - {LATEST})
+    result = p.run()
+    assert result.ingested == [LATEST] and p.fetched == [LATEST]
+    assert p.ingested == [f"s3a://gdelt-landing/events/{LATEST}.csv"]
+    assert (result.new_rows, result.batch_rows) == (10, 12)
+
+
+def test_a_slot_the_manifest_announced_but_gdelt_does_not_serve_is_skipped_not_failed():
+    """Today's incident: the manifest named 11:00, every file was a 404."""
+    p = Pass(bronze=set(cu.slot_grid(LATEST, 1)) - {LATEST}, published=set(cu.slot_grid(LATEST, 1)) - {LATEST})
+    result = p.run()
+    assert result.skipped == [LATEST] and result.ingested == [] and p.ingested == []
+
+
+def test_the_skipped_slot_is_picked_up_by_the_next_cycle_once_it_is_published():
+    bronze = set(cu.slot_grid(LATEST, 1)) - {LATEST}
+    Pass(bronze=bronze, published=bronze).run()                       # cycle 1: 404
+    result = Pass(bronze=bronze).run()                                # cycle 2: published
+    assert result.ingested == [LATEST] and result.skipped == []
+
+
+def test_an_earlier_hole_is_filled_along_with_the_newest_slot():
+    hole = "20261221101500"
+    p = Pass(bronze=set(cu.slot_grid(LATEST, 1)) - {LATEST, hole})
+    result = p.run()
+    assert result.ingested == [LATEST, hole]                          # newest first
+
+
+def test_a_file_that_was_downloaded_but_never_ingested_is_not_downloaded_again():
+    """A download followed by a failed ingest leaves the file in the bucket and nothing in Bronze."""
+    stuck = "20261221103000"
+    p = Pass(bronze=set(cu.slot_grid(LATEST, 1)) - {stuck}, landed={stuck})
+    result = p.run()
+    assert result.ingested == [stuck] and p.fetched == []
+
+
+def test_a_failed_ingest_raises_so_dagster_retries_and_the_slot_stays_pending():
+    p = Pass(bronze=set(cu.slot_grid(LATEST, 1)) - {LATEST}, ingest_error_on=LATEST)
+    with pytest.raises(RuntimeError, match="spark exploded"):
+        p.run()
+    assert cu.pending_slots(LATEST, set(cu.slot_grid(LATEST, 1)) - {LATEST}, 1) == [LATEST]
+
+
+def test_the_cap_handles_the_newest_slots_first_and_reports_the_rest():
+    p = Pass(bronze=set(), hours=6, max_slots=3)
+    result = p.run()
+    assert result.ingested == cu.slot_grid(LATEST, 6)[::-1][:3] and result.deferred == 22          # 25 pending, 3 handled
+
+
+def test_old_slots_gdelt_never_published_do_not_hold_back_the_fresh_ones():
+    grid = cu.slot_grid(LATEST, 6)
+    never = set(grid[:10])                                            # ten old holes GDELT will never fill
+    bronze = set(grid) - never - {LATEST}
+    result = Pass(bronze=bronze, published={LATEST}, hours=6, max_slots=3).run()
+    assert result.ingested == [LATEST]                                # the fresh slot went first
+    assert len(result.skipped) == 2 and set(result.skipped) <= never  # the cap's other two tries went to old holes
+    assert result.deferred == 8
+
+
+# --------------------------------------------------------------------------- the asset
+class Context:
+    def __init__(self):
+        self.metadata, self.warnings = {}, []
+        self.log = type("L", (), {"warning": lambda _s, m: self.warnings.append(m)})()
+
+    def add_output_metadata(self, md):
+        self.metadata.update(md)
+
+
+class Resource:
+    def __init__(self):
+        self.stopped = False
+
+    def get_spark(self):
+        outer = self
+
+        class Session:
+            def stop(self):
+                outer.stopped = True
+        return Session()
+
+
+def test_asset_reports_what_it_did_and_always_closes_the_spark_session(monkeypatch):
+    monkeypatch.setattr(assets, "get_latest_timestamps", lambda: {"events": LATEST})
+    monkeypatch.setattr(assets, "s3_client", lambda: "client")
+    seen = {}
+
+    def fake_catch_up(session, client, stream, latest, **kw):
+        seen.update(stream=stream, latest=latest, client=client, **kw)
+        return cu.CatchUpResult(ingested=["20261221104500"], skipped=[LATEST], deferred=2, new_rows=5, batch_rows=7)
+    monkeypatch.setattr(assets, "catch_up", fake_catch_up)
+    ctx, res = Context(), Resource()
+    assets._ingest_stream(ctx, res, "events", "local.bronze.events", "date_added_ts", "INGEST")
+    assert seen["stream"] == "events" and seen["latest"] == LATEST and seen["client"] == "client"
+    assert seen["table"] == "local.bronze.events" and seen["ts_column"] == "date_added_ts" and seen["ingest"] == "INGEST"
+    assert ctx.metadata["not_published_yet"] == LATEST and ctx.metadata["ingested_slots"] == "20261221104500"
+    assert ctx.metadata["deferred_to_next_cycle"] == 2 and ctx.metadata["new_rows"] == 5
+    assert res.stopped and len(ctx.warnings) == 1
+
+
+def test_asset_closes_the_spark_session_when_the_catch_up_fails(monkeypatch):
+    monkeypatch.setattr(assets, "get_latest_timestamps", lambda: {"mentions": LATEST})
+    monkeypatch.setattr(assets, "s3_client", lambda: "client")
+    monkeypatch.setattr(assets, "catch_up", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    res = Resource()
+    with pytest.raises(RuntimeError):
+        assets._ingest_stream(Context(), res, "mentions", "local.bronze.mentions", "mention_ts", None)
+    assert res.stopped
+
 
 ---
 tests/test_gdelt_fetch.py
@@ -10071,13 +10563,6 @@ def test_s3_client_reads_credentials_from_the_environment(monkeypatch):
     client = gdelt_fetch.s3_client()
     assert client.meta.endpoint_url == "http://minio:9000"
 
-
----
-tests/test_gdelt_fetch.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 tests/test_gkg_sensor.py
@@ -10346,13 +10831,6 @@ def test_sensor_survives_manifest_outage(wired, monkeypatch):
 
 
 ---
-tests/test_gkg_sensor.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 tests/test_gold_aggregate.py
 ---
 """Tests for the Gold layer logic (spark/jobs/gold_aggregate.py) on tiny fixtures."""
@@ -10361,9 +10839,11 @@ from datetime import date
 import pytest
 
 from gold_aggregate import (
+    PRUNE_MENTION_COUNTS_SQL,
     compute_bilateral_sentiment,
     compute_mention_counts,
     compute_state_conflict,
+    merge_mention_counts,
 )
 from helpers import make_df
 
@@ -10477,6 +10957,39 @@ def test_mention_counts_are_full_totals_per_event(spark):
     assert (rows[2]["total_mentions"], rows[2]["total_sources"]) == (1, 1)
     assert rows[2]["running_avg_tone"] == pytest.approx(-1.0)
 
+
+# --------------------------------------------------------------------------- mention-count upkeep
+class RecordingSpark:
+    """Silver comes from a real DataFrame; every SQL statement is recorded instead of run (no Iceberg here)."""
+
+    def __init__(self, real):
+        self.real, self.statements = real, []
+
+    def table(self, name):
+        assert name == "local.silver.mentions_enriched"
+        return self.real.createDataFrame(
+            [(1, "a", 1.0), (1, "b", 3.0), (2, "a", 2.0)],
+            "GLOBALEVENTID long, MentionSourceName string, MentionDocTone double")
+
+    def sql(self, statement):
+        self.statements.append(" ".join(statement.split()))
+
+
+def test_merge_is_followed_by_a_prune_of_events_silver_no_longer_has(spark):
+    rec = RecordingSpark(spark)
+    assert merge_mention_counts(rec) == 2                      # distinct events merged
+    assert len(rec.statements) == 2
+    assert rec.statements[0].startswith("MERGE INTO local.gold.india_event_mention_counts")
+    assert rec.statements[1] == " ".join(PRUNE_MENTION_COUNTS_SQL.split())
+
+
+def test_the_prune_statement_is_a_delete_keyed_on_the_event_id(spark):
+    parsed = spark._jsparkSession.sessionState().sqlParser().parsePlan(PRUNE_MENTION_COUNTS_SQL)
+    assert "Delete" in parsed.getClass().getSimpleName()
+    sql = " ".join(PRUNE_MENTION_COUNTS_SQL.split())
+    assert "NOT EXISTS" in sql and "local.silver.mentions_enriched" in sql and "s.GLOBALEVENTID = t.GLOBALEVENTID" in sql
+
+
 ---
 tests/test_health_cli.py
 ---
@@ -10540,13 +11053,6 @@ def test_runs_and_firing_alerts_are_listed():
 def test_no_runs_yet_is_stated():
     assert "none yet" in health_cli.format_report(report(runs={}), NOW, SETTINGS)
 
-
----
-tests/test_health_cli.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 tests/test_health_extras.py
@@ -10735,13 +11241,6 @@ def test_spark_outage_is_an_alert_not_an_exception():
 
 
 ---
-tests/test_health_extras.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
-
----
 tests/test_maintenance.py
 ---
 """Tests for dagster/gdelt_pipeline/maintenance.py. Iceberg is not available locally, so the
@@ -10813,7 +11312,7 @@ def test_only_bronze_is_compacted():
 
 
 def test_compaction_comes_before_expiry_for_the_same_table():
-    assert steps_for(plan(), "bronze.events") == ["compact", "expire"]
+    assert steps_for(plan(), "bronze.events") == ["retain", "compact", "expire"]
 
 
 def test_compaction_only_touches_closed_days_so_it_cannot_collide_with_live_appends():
@@ -10855,7 +11354,7 @@ def test_orphan_cleanup_is_off_by_default_and_uses_its_own_age_when_on():
 
 
 def test_statements_use_the_catalog_procedures_and_a_table_name_relative_to_the_catalog():
-    for s in plan(remove_orphans=True):
+    for s in plan(remove_orphans=True, retention_days=0):
         assert s.sql.startswith("CALL local.system.")
         assert f"table => '{s.table}'" in s.sql
         assert "local." not in s.sql.split("table =>", 1)[1]          # 'bronze.events', not 'local.bronze.events'
@@ -10878,7 +11377,8 @@ def test_statements_do_not_depend_on_the_current_time_zone_of_the_machine():
 # --------------------------------------------------------------------------- settings
 def test_settings_defaults():
     s = m.Settings.from_env({})
-    assert (s.retain_days, s.retain_last, s.compact, s.remove_orphans, s.orphan_days) == (3, 10, True, False, 3)
+    assert (s.retain_days, s.retain_last, s.compact, s.remove_orphans, s.orphan_days) == (1, 10, True, False, 3)
+    assert s.retention_days == 3
 
 
 def test_settings_overrides():
@@ -10887,14 +11387,151 @@ def test_settings_overrides():
     assert (s.retain_days, s.retain_last, s.compact, s.remove_orphans, s.orphan_days) == (7, 50, False, True, 5)
 
 
-@pytest.mark.parametrize("value, expected", [("0", 1), ("-4", 1), ("abc", 3), ("", 3)])
-def test_retention_can_never_be_zero_or_negative(value, expected):
+@pytest.mark.parametrize("value, expected", [("0", 1), ("-4", 1), ("abc", 1), ("", 1)])
+def test_snapshot_retention_can_never_be_zero_or_negative(value, expected):
     assert m.Settings.from_env({"MAINT_SNAPSHOT_RETAIN_DAYS": value}).retain_days == expected
 
 
 def test_orphan_cleanup_needs_an_explicit_true():
     for value in ("", "yes", "1", "false"):
         assert not m.Settings.from_env({"MAINT_REMOVE_ORPHANS": value}).remove_orphans
+
+
+# --------------------------------------------------------------------------- data retention
+def retain_steps(steps):
+    return [s for s in steps if s.action == "retain"]
+
+
+def test_cutoff_is_the_start_of_the_day_n_days_back():
+    assert m.retention_cutoff(NOW, m.Settings(retention_days=3)) == datetime(2026, 10, 18, tzinfo=UTC)
+    assert m.retention_cutoff(NOW, m.Settings(retention_days=1)) == datetime(2026, 10, 20, tzinfo=UTC)
+
+
+def test_cutoff_follows_the_utc_day_not_the_local_one():
+    late_ist = datetime(2026, 10, 21, 2, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))   # 20 Oct 20:30 UTC
+    assert m.retention_cutoff(late_ist, m.Settings(retention_days=3)) == datetime(2026, 10, 17, tzinfo=UTC)
+
+
+def test_retention_off_means_no_retain_steps_and_no_cutoff():
+    off = m.Settings(retention_days=0)
+    assert m.retention_cutoff(NOW, off) is None
+    assert retain_steps(m.build_plan(NOW, off)) == []
+
+
+def test_bronze_rows_before_the_cutoff_are_deleted_on_each_tables_own_column():
+    by_table = {s.table: s.sql for s in retain_steps(plan())}
+    cut = "TIMESTAMP '2026-10-18 00:00:00+00:00'"
+    assert by_table["bronze.events"] == f"DELETE FROM local.bronze.events WHERE date_added_ts < {cut}"
+    assert by_table["bronze.mentions"] == f"DELETE FROM local.bronze.mentions WHERE mention_ts < {cut}"
+    assert by_table["bronze.gkg"] == f"DELETE FROM local.bronze.gkg WHERE gkg_ts < {cut}"
+
+
+def test_the_bronze_delete_can_not_reach_todays_partition():
+    cut = m.retention_cutoff(NOW, DEFAULT)
+    assert cut <= NOW.replace(hour=0, minute=0) - timedelta(days=1)
+
+
+def test_only_bronze_gets_a_retain_step():
+    """Silver and Gold follow Bronze by themselves (full rewrites, plus the Gold job's own prune)."""
+    assert {s.table for s in retain_steps(plan())} == {"bronze.events", "bronze.mentions", "bronze.gkg"}
+
+
+def test_retain_comes_first_so_compaction_and_expiry_work_on_what_is_left():
+    for table in m.COMPACT_COLUMN:
+        assert steps_for(plan(), table)[0] == "retain"
+
+
+def test_retention_delete_statements_parse_as_spark_sql(spark):
+    """The statements are not run (no Iceberg here) but must at least be valid Spark SQL."""
+    for step in retain_steps(plan()):
+        parsed = spark._jsparkSession.sessionState().sqlParser().parsePlan(step.sql)
+        assert "Delete" in parsed.getClass().getSimpleName(), step.sql
+
+
+def test_the_deleted_rows_are_the_ones_before_the_cutoff(spark):
+    where = re.search(r"WHERE (.*)$", [s for s in retain_steps(plan()) if s.table == "bronze.gkg"][0].sql).group(1)
+    df = spark.createDataFrame([(datetime(2026, 10, 17, 23, 59),), (datetime(2026, 10, 18, 0, 0),)], "gkg_ts timestamp")
+    assert [r[0] for r in df.where(where).collect()] == [datetime(2026, 10, 17, 23, 59)]
+
+
+def test_retention_setting_defaults_overrides_and_off_switch():
+    assert m.Settings.from_env({}).retention_days == 3
+    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "5"}).retention_days == 5
+    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "0"}).retention_days == 0
+    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "-2"}).retention_days == 0
+    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "abc"}).retention_days == 3
+
+
+def test_retention_is_never_shorter_than_the_verification_lookback():
+    env = {"MAINT_RETENTION_DAYS": "2", "VERIFY_LOOKBACK_DAYS": "5"}
+    assert m.Settings.from_env(env).retention_days == 5
+    assert m.Settings.from_env({"MAINT_RETENTION_DAYS": "0", "VERIFY_LOOKBACK_DAYS": "5"}).retention_days == 0
+
+
+# --------------------------------------------------------------------------- landing bucket
+class FakeS3:
+    """Just enough of a boto3 client: a paginator over the keys, and delete_objects."""
+    def __init__(self, keys, errors=None, fail_list=False):
+        self.keys, self.deleted, self.errors, self.fail_list = list(keys), [], errors, fail_list
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        outer = self
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix):
+                if outer.fail_list:
+                    raise RuntimeError("connection refused")
+                matching = [k for k in outer.keys if k.startswith(Prefix)]
+                for i in range(0, max(len(matching), 1), 2):       # tiny pages, to exercise paging
+                    yield {"Contents": [{"Key": k} for k in matching[i:i + 2]]} if matching else {}
+        return Paginator()
+
+    def delete_objects(self, Bucket, Delete):
+        self.deleted += [o["Key"] for o in Delete["Objects"]]
+        return {"Errors": self.errors} if self.errors else {}
+
+
+CUT = datetime(2026, 10, 18, tzinfo=UTC)
+
+
+def test_only_old_files_in_the_known_shape_are_selected():
+    keys = ["events/20261017234500.csv", "events/20261018000000.csv", "mentions/20261010000000.csv",
+            "gkg/20260101000000.csv", "events/notes.txt", "other/20260101000000.csv",
+            "events/20261017234500.csv.bak", "events/2026101723450.csv", "events/"]
+    assert m.landing_keys_before(keys, CUT) == [
+        "events/20261017234500.csv", "mentions/20261010000000.csv", "gkg/20260101000000.csv"]
+
+
+def test_prune_deletes_the_old_files_and_reports_the_counts():
+    s3 = FakeS3(["events/20261017000000.csv", "events/20261019000000.csv", "mentions/20261001000000.csv",
+                 "gkg/20261018000000.csv", "gkg/20260930000000.csv"])
+    result = REAL_PRUNE(s3, CUT)
+    assert result.ok and result.action == "retain" and result.table == "s3://gdelt-landing"
+    assert sorted(s3.deleted) == ["events/20261017000000.csv", "gkg/20260930000000.csv", "mentions/20261001000000.csv"]
+    assert result.detail.startswith("deleted 3 of 5 files")
+
+
+def test_prune_with_nothing_old_deletes_nothing():
+    s3 = FakeS3(["events/20261019000000.csv"])
+    assert REAL_PRUNE(s3, CUT).ok and s3.deleted == []
+
+
+def test_prune_deletes_in_batches_of_a_thousand():
+    s3 = FakeS3([f"events/2026100{d}{h:02d}0000.csv" for d in range(1, 3) for h in range(24)] * 30)
+    calls = []
+    original = s3.delete_objects
+    s3.delete_objects = lambda Bucket, Delete: (calls.append(len(Delete["Objects"])), original(Bucket, Delete))[1]
+    assert REAL_PRUNE(s3, CUT).ok
+    assert calls == [1000, 440]
+
+
+def test_prune_reports_a_delete_error_and_a_listing_error_instead_of_crashing():
+    bad = REAL_PRUNE(FakeS3(["events/20260101000000.csv"],
+                                 errors=[{"Key": "events/20260101000000.csv", "Message": "denied"}]), CUT)
+    assert not bad.ok and "denied" in bad.detail
+    down = REAL_PRUNE(FakeS3([], fail_list=True), CUT)
+    assert not down.ok and "connection refused" in down.detail
 
 
 # --------------------------------------------------------------------------- running a plan
@@ -10925,7 +11562,7 @@ class FakeSpark:
 
 
 def test_steps_run_in_order_and_report_the_procedure_output():
-    steps = plan(compact=False)[:2]
+    steps = plan(compact=False, retention_days=0)[:2]
     spark = FakeSpark(rows_for={"expire_snapshots(table => 'bronze.events'": [Row(deleted_data_files_count=7, deleted_manifest_files_count=2)]})
     results = m.run_plan(spark, steps)
     assert spark.statements == [s.sql for s in steps]
@@ -10968,7 +11605,7 @@ class HealthSpark:
         self.per_table, self.unreadable = per_table or {}, unreadable
 
     def sql(self, statement):
-        if statement.startswith("CALL"):
+        if statement.startswith(("CALL", "DELETE")):
             return Result()
         table = re.search(r"local\.([\w.]+?)\.(files|snapshots)", statement).group(1)
         if table in self.unreadable:
@@ -11004,7 +11641,7 @@ def test_oldest_snapshot_far_past_the_retention_means_expiry_is_not_working():
 
 
 def test_a_little_past_the_retention_is_tolerated():
-    assert m.evaluate_health({"t": h(snapshots=400, oldest=NOW - timedelta(days=4))}, NOW, DEFAULT) == []
+    assert m.evaluate_health({"t": h(snapshots=400, oldest=NOW - timedelta(days=2))}, NOW, DEFAULT) == []
 
 
 def test_an_idle_table_with_only_the_kept_snapshots_is_not_a_problem():
@@ -11044,6 +11681,16 @@ class FakeSparkResource(ConfigurableResource):
         pass
 
 
+REAL_PRUNE = m.prune_landing
+
+
+@pytest.fixture(autouse=True)
+def no_real_minio(monkeypatch):
+    """Retention is on by default, so every job run would reach for MinIO. Default: a landing prune that succeeds."""
+    calls.clear()
+    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", True, "deleted 0 of 0 files"))
+
+
 def run_job(monkeypatch, report):
     monkeypatch.setattr(m, "maintain", lambda spark, now, settings, on_result=None: report)
     test_defs = Definitions(jobs=[m.maintenance_job], resources={"spark": FakeSparkResource()})
@@ -11068,6 +11715,37 @@ def test_job_fails_with_a_readable_message_when_a_step_failed(monkeypatch):
     assert "silver.events_india expire: RuntimeError: nope" in failure.event_specific_data.error.message
 
 
+def patch_landing(monkeypatch, result):
+    import gdelt_pipeline.gdelt_fetch as fetch
+    monkeypatch.setattr(fetch, "s3_client", lambda: "client")
+    monkeypatch.setattr(m, "prune_landing", lambda client, cutoff, bucket=m.LANDING_BUCKET: (
+        calls.append((client, cutoff)), result)[1])
+
+
+calls = []
+
+
+def test_job_prunes_the_landing_bucket_with_the_retention_cutoff(monkeypatch):
+    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", True, "deleted 2 of 9 files"))
+    assert run_job(monkeypatch, good_report()).success
+    (client, cutoff), = calls
+    assert client == "client" and cutoff == m.retention_cutoff(datetime.now(UTC), DEFAULT)
+
+
+def test_job_fails_when_the_landing_prune_fails(monkeypatch):
+    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", False, "RuntimeError: denied"))
+    out = run_job(monkeypatch, good_report())
+    assert not out.success
+    failure = [e for e in out.all_events if e.event_type == DagsterEventType.STEP_FAILURE][0]
+    assert "s3://gdelt-landing retain: RuntimeError: denied" in failure.event_specific_data.error.message
+
+
+def test_job_leaves_the_landing_bucket_alone_when_retention_is_off(monkeypatch):
+    patch_landing(monkeypatch, m.StepResult("s3://gdelt-landing", "retain", True, "x"))
+    monkeypatch.setenv("MAINT_RETENTION_DAYS", "0")
+    assert run_job(monkeypatch, good_report()).success and calls == []
+
+
 def test_job_fails_when_expiry_is_not_working(monkeypatch):
     report = good_report()
     report.problems.append("bronze.events: oldest snapshot is 9 days old")
@@ -11090,13 +11768,6 @@ def test_registered_and_alerted_on():
     assert repo.get_schedule_def(m.maintenance_schedule.name).job_name == "gdelt_maintenance_daily"
     assert "gdelt_maintenance_daily" in MONITORED_JOBS
 
-
----
-tests/test_maintenance.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 tests/test_metrics_exporter.py
@@ -11205,13 +11876,6 @@ def test_http_endpoint_serves_metrics_health_and_404():
     finally:
         server.shutdown()
 
-
----
-tests/test_metrics_exporter.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 tests/test_monitoring.py
@@ -11683,13 +12347,6 @@ def test_digest_lists_active_alerts():
 
 
 ---
-tests/test_monitoring.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 tests/test_monitoring_configs.py
 ---
 """Guards on the metrics stack configuration: files parse, and every metric the Prometheus rules
@@ -11741,13 +12398,6 @@ def test_deploy_script_ships_executable_and_never_force_pushes_or_merges():
     assert "--ff-only" in script and "git push" not in script and "docker volume" not in script
     assert "down -v" not in script                                          # data volumes are never wiped
 
-
----
-tests/test_monitoring_configs.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 tests/test_schemas.py
@@ -11810,13 +12460,6 @@ def test_partition_columns_exist():
         if match:
             assert match.group(1) in statement.split("USING iceberg")[0]
 
-
----
-tests/test_schemas.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
 
 ---
 tests/test_silver_transform.py
@@ -12337,13 +12980,6 @@ def test_every_schedule_states_on_or_off_on_purpose():
 
 
 ---
-tests/test_verification.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 tests/test_verify_all.py
 ---
 """Tests for run_checks() in spark/jobs/verify_all.py.
@@ -12600,13 +13236,6 @@ def test_match_rate_with_no_mentions_fails_instead_of_dividing_by_zero(spark):
 
 
 ---
-tests/test_verify_all.py:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 .github/dependabot.yml
 ---
 version: 2
@@ -12645,13 +13274,6 @@ updates:
 
 
 ---
-.github/dependabot.yml:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-monitoring-patch (2).zip 
-
----
 .github/workflows/cd.yml
 ---
 name: CD (local stack)
@@ -12662,7 +13284,7 @@ name: CD (local stack)
 # Then (recommended) create an Environment called `local` with yourself as required reviewer, so a
 # deploy waits for your approval.
 #
-# Runs after CI has succeeded on main, or by hand (Actions -> CD -> Run workflow).
+# Runs after CI has succeeded on a push to main, or by hand (Actions -> CD -> Run workflow).
 on:
   workflow_run:
     workflows: ["CI"]
@@ -12684,8 +13306,17 @@ concurrency:
 
 jobs:
   deploy:
-    # Only deploy a commit whose CI passed. A manual run is allowed on any branch you choose.
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Automatic deploys only for a CI run that
+    #   * succeeded,
+    #   * was started by a push (not the nightly schedule or a pull request: otherwise every night
+    #     leaves a pending approval, and a fork PR whose branch is called "main" would match too),
+    #   * belongs to this repository.
+    # A manual run is allowed on any branch you choose.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: [self-hosted, lakehouse]
     environment: local
     timeout-minutes: 30
@@ -12697,12 +13328,21 @@ jobs:
         env:
           DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-          WITH_MON: ${{ github.event_name == 'workflow_dispatch' && inputs.with_monitoring || 'true' }}
+          # `a && b || c` is wrong here: when the input is false it falls through to 'true'.
+          # This form yields the input's value for a manual run and true for an automatic one.
+          WITH_MON: ${{ github.event_name != 'workflow_dispatch' || inputs.with_monitoring }}
+          # CI already linted and tested exactly this commit, so an automatic deploy does not repeat
+          # it on the host (which may have no Java / pytest / ruff). A manual run on an arbitrary
+          # branch has no such guarantee, so it keeps the tests.
+          CI_PASSED: ${{ github.event_name == 'workflow_run' }}
+          # minio/minio and minio/mc are gone from Docker Hub; CI's overlay builds both from source.
+          DEPLOY_COMPOSE_EXTRA: ci/docker-compose.ci.yml
         run: |
           test -n "$DEPLOY_DIR" || { echo "Set the repository variable DEPLOY_DIR"; exit 1; }
           cd "$DEPLOY_DIR"
           args=(--ref "$SHA")
           [ "$WITH_MON" = "true" ] && args+=(--with-monitoring)
+          [ "$CI_PASSED" = "true" ] && args+=(--skip-tests)
           bash scripts/deploy.sh "${args[@]}"
 
       - name: Upload deploy logs
@@ -12713,13 +13353,6 @@ jobs:
           path: ${{ vars.DEPLOY_DIR }}/logs/deploy_*/
           if-no-files-found: ignore
 
-
----
-.github/workflows/cd.yml:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 .github/workflows/ci.yml
@@ -12870,13 +13503,6 @@ jobs:
             }
 
 
-
----
-.github/workflows/ci.yml:Zone.Identifier
----
-[ZoneTransfer]
-ZoneId=3
-ReferrerUrl=C:\Users\saini\Downloads\gdelt-lakehouse-monitoring-cicd.zip 
 
 ---
 pytest.ini

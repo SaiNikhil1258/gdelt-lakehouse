@@ -259,3 +259,173 @@ def test_sensor_survives_manifest_outage(wired, monkeypatch):
     monkeypatch.setattr(sensors, "get_latest_timestamps", boom)
     result, cursor = run_sensor(json.dumps({"processed": slot(0), "parked": [], "given_up": []}))
     assert isinstance(result, SkipReason) and cursor["processed"] == slot(0)
+
+
+# --------------------------------------------------------------------------- slots whose run never landed the file
+class Bucket:
+    """Fake landing bucket: `landed` slots exist; `broken` makes every check raise."""
+
+    def __init__(self, landed=(), broken=False):
+        self.landed, self.broken, self.asked = set(landed), broken, []
+
+    def __call__(self, s):
+        self.asked.append(s)
+        if self.broken:
+            raise RuntimeError("minio unreachable")
+        return s in self.landed
+
+
+def epoch(minutes_after_t0):
+    return int((T0 + timedelta(minutes=minutes_after_t0)).timestamp())
+
+
+def retry_tick(state, now_minutes, gdelt, bucket, latest=None):
+    return evaluate_tick(state, latest, T0 + timedelta(minutes=now_minutes), gdelt, 24, is_landed=bucket)
+
+
+def test_a_requested_slot_is_remembered_with_the_time_of_the_request():
+    r = tick(GkgState(processed=slot(-15)), slot(0), T0, Gdelt({slot(0)}))
+    assert r.state.requested == {slot(0): epoch(0)}
+
+
+def test_a_parked_slot_that_gets_published_is_remembered_too():
+    r = tick(GkgState(processed=slot(0), parked=[slot(0)]), slot(0), T0 + timedelta(minutes=20), Gdelt({slot(0)}))
+    assert r.requests == [slot(0)] and r.state.requested == {slot(0): epoch(20)}
+
+
+def test_nothing_is_checked_before_the_retry_delay_is_over():
+    bucket = Bucket()
+    r = retry_tick(GkgState(processed=slot(0), requested={slot(0): epoch(0)}), 44, Gdelt({slot(0)}), bucket)
+    assert bucket.asked == [] and r.retries == [] and r.state.requested == {slot(0): epoch(0)}
+
+
+def test_a_slot_whose_file_landed_is_forgotten_and_not_requested_again():
+    r = retry_tick(GkgState(processed=slot(0), requested={slot(0): epoch(0)}), 60, Gdelt({slot(0)}), Bucket({slot(0)}))
+    assert r.retries == [] and r.requests == [] and r.state.requested == {}
+
+
+def test_a_slot_whose_run_did_not_land_the_file_is_requested_again_if_gdelt_serves_it():
+    """The incident: the sensor saw a 200, the run got a 404, the file never landed."""
+    r = retry_tick(GkgState(processed=slot(0), requested={slot(0): epoch(0)}), 60, Gdelt({slot(0)}), Bucket())
+    assert r.retries == [slot(0)] and r.state.requested == {slot(0): epoch(60)}
+
+
+def test_the_retry_waits_the_full_delay_again_before_the_next_one():
+    state = GkgState(processed=slot(0), requested={slot(0): epoch(60)})
+    bucket = Bucket()
+    assert retry_tick(state, 100, Gdelt({slot(0)}), bucket).retries == []
+    assert retry_tick(state, 105, Gdelt({slot(0)}), bucket).retries == [slot(0)]
+
+
+def test_a_slot_gdelt_does_not_serve_is_not_requested_and_is_checked_again_next_tick():
+    g = Gdelt()
+    r = retry_tick(GkgState(processed=slot(0), requested={slot(0): epoch(0)}), 60, g, Bucket())
+    assert r.retries == [] and r.state.requested == {slot(0): epoch(0)}
+    assert g.asked == [slot(0)]
+
+
+def test_a_slot_older_than_the_give_up_limit_is_dropped_quietly():
+    state = GkgState(processed=slot(0), requested={slot(0): epoch(0)})
+    r = retry_tick(state, 25 * 60, Gdelt({slot(0)}), Bucket())
+    assert r.retries == [] and r.state.requested == {}
+
+
+def test_a_broken_bucket_does_not_stop_the_sensor_or_lose_the_slot():
+    state = GkgState(processed=slot(-15), requested={slot(-60): epoch(-60)})
+    r = retry_tick(state, 0, Gdelt({slot(0)}), Bucket(broken=True), latest=slot(0))
+    assert r.requests == [slot(0)]                                  # the normal flow still ran
+    assert r.retries == [] and "minio unreachable" in r.landing_error
+    assert slot(-60) in r.state.requested
+
+
+def test_gdelt_being_down_during_the_retry_check_is_reported_and_keeps_the_slot():
+    state = GkgState(processed=slot(0), requested={slot(0): epoch(0)})
+    r = retry_tick(state, 60, Gdelt(down=True), Bucket())
+    assert r.error and r.retries == [] and r.state.requested == {slot(0): epoch(0)}
+
+
+def test_only_a_few_slots_are_checked_per_tick_oldest_first():
+    state = GkgState(processed=slot(0), requested={slot(-15 * i): epoch(-15 * i) for i in range(10, 0, -1)})
+    bucket = Bucket()
+    retry_tick(state, 60, Gdelt(), bucket)
+    assert bucket.asked == [slot(-15 * i) for i in range(10, 4, -1)]
+    assert len(bucket.asked) == sensors.MAX_RETRY_CHECKS
+
+
+def test_without_a_bucket_check_nothing_is_ever_requested_twice():
+    r = evaluate_tick(GkgState(processed=slot(0), requested={slot(0): epoch(0)}), None, T0 + timedelta(hours=2),
+                      Gdelt({slot(0)}), 24)
+    assert r.retries == []
+
+
+def test_requested_survives_the_cursor_round_trip_and_old_cursors_still_load():
+    s = GkgState(processed=slot(0), requested={slot(0): epoch(0)})
+    assert load_state(dump_state(s)) == s
+    assert load_state(json.dumps({"processed": slot(0), "parked": [], "given_up": []})).requested == {}
+    assert "requested" not in json.loads(dump_state(GkgState(processed=slot(0))))
+    assert load_state(json.dumps({"processed": slot(0), "requested": {"a": "x", "b": 5}})).requested == {"b": 5}
+
+
+# --------------------------------------------------------------------------- the Dagster sensor, retries
+def test_sensor_starts_another_run_with_a_new_run_key_when_the_first_one_never_landed(wired, monkeypatch):
+    clock, g = wired
+    g.published = {slot(0)}
+    monkeypatch.setattr(sensors, "_is_landed", lambda s: False)
+    result, cursor = run_sensor()                                         # tick 1: request, remembered
+    assert [r.run_key for r in result] == [slot(0)] and cursor["requested"] == {slot(0): epoch(0)}
+    clock["t"] = T0 + timedelta(minutes=50)
+    result, cursor = run_sensor(json.dumps(cursor))                       # tick 2: nothing landed, retry
+    assert [r.run_key for r in result] == [f"{slot(0)}@{epoch(50)}"]
+    assert result[0].run_config["ops"]["bronze_gkg"]["config"] == {"timestamp": slot(0)}
+    assert cursor["requested"] == {slot(0): epoch(50)}
+
+
+def test_sensor_does_nothing_more_once_the_file_has_landed(wired, monkeypatch):
+    clock, g = wired
+    g.published = {slot(0)}
+    monkeypatch.setattr(sensors, "_is_landed", lambda s: True)
+    _, cursor = run_sensor()
+    clock["t"] = T0 + timedelta(minutes=50)
+    result, cursor = run_sensor(json.dumps(cursor))
+    assert isinstance(result, SkipReason) and "requested" not in cursor
+
+
+def test_sensor_survives_a_bucket_failure(wired, monkeypatch):
+    clock, g = wired
+    g.published = {slot(0)}
+
+    def boom(s):
+        raise RuntimeError("minio unreachable")
+    monkeypatch.setattr(sensors, "_is_landed", boom)
+    _, cursor = run_sensor()
+    clock["t"] = T0 + timedelta(minutes=50)
+    result, cursor = run_sensor(json.dumps(cursor))
+    assert isinstance(result, SkipReason) and cursor["requested"] == {slot(0): epoch(0)}
+
+
+def test_is_landed_tells_a_missing_file_from_a_broken_bucket(monkeypatch):
+    from botocore.exceptions import ClientError
+
+    class S3:
+        def __init__(self, code):
+            self.code = code
+
+        def head_object(self, Bucket, Key):
+            assert Bucket == "gdelt-landing" and Key == f"gkg/{slot(0)}.csv"
+            if self.code is None:
+                return {}
+            raise ClientError({"Error": {"Code": self.code}}, "HeadObject")
+
+    for code, expected in ((None, True), ("404", False), ("NoSuchKey", False)):
+        monkeypatch.setattr(sensors, "s3_client", lambda c=code: S3(c))
+        assert sensors._is_landed(slot(0)) is expected
+    monkeypatch.setattr(sensors, "s3_client", lambda: S3("AccessDenied"))
+    with pytest.raises(ClientError):
+        sensors._is_landed(slot(0))
+
+
+def test_when_gdelt_is_unreachable_for_the_normal_scan_the_bucket_is_not_asked_either():
+    state = GkgState(processed=slot(-15), requested={slot(-60): epoch(-60)})
+    bucket = Bucket()
+    r = retry_tick(state, 0, Gdelt(down=True), bucket, latest=slot(0))
+    assert r.error and bucket.asked == []
